@@ -111,11 +111,14 @@ static void av_secure_zero(void *ptr, size_t len) {
 /* Constant-time byte comparison (blocks timing side-channels on digests/keys) */
 __attribute__((noinline))
 static bool av_ct_eq(const uint8_t *a, const uint8_t *b, size_t len) {
-    volatile uint8_t diff = 0u;
+    uint32_t diff = 0u;
     for (size_t i = 0; i < len; i++) {
-        diff = (uint8_t)(diff | (uint8_t)(a[i] ^ b[i]));
+        diff |= (uint32_t)(a[i] ^ b[i]);
+        __asm__ __volatile__("" : "+r"(diff));
     }
-    return diff == 0u;
+    uint32_t eq = (uint32_t)((diff - 1u) >> 31);
+    __asm__ __volatile__("" : "+r"(eq));
+    return eq != 0u;
 }
 
 /* Deliberately leaky byte comparison used ONLY as Dudect positive calibration control */
@@ -2288,7 +2291,10 @@ static AvDudectResult av_dudect_run_cmp_harness(bool use_ct, uint32_t samples_pe
         AvDudectResult empty; memset(&empty, 0, sizeof(empty)); return empty;
     }
 
-    uint8_t secret[256], class_a[256], class_b[256];
+    __attribute__((aligned(64))) uint8_t secret[256];
+    __attribute__((aligned(64))) uint8_t work[256];
+    __attribute__((aligned(64))) uint8_t class_a[256];
+    __attribute__((aligned(64))) uint8_t class_b[256];
     for (uint32_t i = 0; i < 256u; i++) {
         secret[i]  = (uint8_t)(i * 37u + 13u);
         class_a[i] = secret[i];
@@ -2299,8 +2305,9 @@ static AvDudectResult av_dudect_run_cmp_harness(bool use_ct, uint32_t samples_pe
 
     volatile uint64_t sink = 0;
     for (uint32_t w = 0; w < 200u; w++) {
-        sink += (uint64_t)(use_ct ? av_ct_eq(secret, class_a, 256u)
-                                  : av_leaky_early_cmp_control(secret, class_a, 256u));
+        memcpy(work, (w & 1u) ? class_a : class_b, 256u);
+        sink += (uint64_t)(use_ct ? av_ct_eq(secret, work, 256u)
+                                  : av_leaky_early_cmp_control(secret, work, 256u));
     }
 
     uint64_t rng = 0x9E3779B97F4A7C15ULL;
@@ -2309,11 +2316,11 @@ static AvDudectResult av_dudect_run_cmp_harness(bool use_ct, uint32_t samples_pe
         bool a_first = (rng & 1ULL) != 0ULL;
         for (int pass = 0; pass < 2; pass++) {
             bool is_a = (pass == 0) ? a_first : !a_first;
-            const uint8_t *inp = is_a ? class_a : class_b;
+            memcpy(work, is_a ? class_a : class_b, 256u);
             av_spec_barrier();
             uint64_t c0 = av_rdtscp_cycles();
-            bool res = use_ct ? av_ct_eq(secret, inp, 256u)
-                              : av_leaky_early_cmp_control(secret, inp, 256u);
+            bool res = use_ct ? av_ct_eq(secret, work, 256u)
+                              : av_leaky_early_cmp_control(secret, work, 256u);
             uint64_t c1 = av_rdtscp_cycles();
             sink += (uint64_t)res;
             if (is_a) ta[i] = c1 - c0;
@@ -2349,8 +2356,9 @@ AV_API AvDudectResult av_dudect_audit_receipt(const AvVisor *v, const AvReceipt 
     uint64_t *tb = (uint64_t *)calloc(samples_per_class, sizeof(uint64_t));
     if (!ta || !tb) { free(ta); free(tb); return empty; }
 
-    AvReceipt ra = *r;
-    AvReceipt rb = *r;
+    __attribute__((aligned(64))) AvReceipt ra = *r;
+    __attribute__((aligned(64))) AvReceipt rb = *r;
+    __attribute__((aligned(64))) AvReceipt work_r;
     ra.signature[63] &= 0x0Fu;
     rb.signature[63] &= 0x0Fu;
     ra.signature[32] ^= 0x01u;
@@ -2358,7 +2366,8 @@ AV_API AvDudectResult av_dudect_audit_receipt(const AvVisor *v, const AvReceipt 
 
     volatile int sink = 0;
     for (uint32_t w = 0; w < 8u; w++) {
-        sink += (int)av_receipt_verify(v, &ra, code, code_len);
+        work_r = (w & 1u) ? ra : rb;
+        sink += (int)av_receipt_verify(v, &work_r, code, code_len);
     }
     uint64_t rng = 0xD1B54A32D192ED03ULL;
     for (uint32_t i = 0; i < samples_per_class; i++) {
@@ -2366,10 +2375,10 @@ AV_API AvDudectResult av_dudect_audit_receipt(const AvVisor *v, const AvReceipt 
         bool a_first = (rng & 1ULL) != 0ULL;
         for (int pass = 0; pass < 2; pass++) {
             bool is_a = (pass == 0) ? a_first : !a_first;
-            const AvReceipt *rec = is_a ? &ra : &rb;
+            work_r = is_a ? ra : rb;
             av_spec_barrier();
             uint64_t c0 = av_rdtscp_cycles();
-            AvStatus st = av_receipt_verify(v, rec, code, code_len);
+            AvStatus st = av_receipt_verify(v, &work_r, code, code_len);
             uint64_t c1 = av_rdtscp_cycles();
             sink += (int)st;
             if (is_a) ta[i] = c1 - c0;
