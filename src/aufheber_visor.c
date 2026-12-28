@@ -1,0 +1,2408 @@
+/* aufheber_visor.c — AUFHEBER-VISOR v4.0.0 Core Implementation
+ * Pure ISO C11 + POSIX mmap/pthread/clock, zero OpenSSL, zero Python, zero Go runtime.
+ */
+#define _GNU_SOURCE
+#include "aufheber_visor.h"
+#include "crypto_ed25519.h"
+
+#include <errno.h>
+#include <fcntl.h>
+#include <math.h>
+#include <sched.h>
+#include <signal.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/mman.h>
+#include <sys/syscall.h>
+#include <sys/wait.h>
+#include <time.h>
+#include <unistd.h>
+
+#ifndef SYS_pkey_alloc
+#define SYS_pkey_alloc 330
+#endif
+#ifndef SYS_pkey_free
+#define SYS_pkey_free 331
+#endif
+
+typedef int64_t (*AvStellaKernelFn)(SolV5CapEnv *env, int64_t fuel_budget);
+
+/* Atomic rw_state bit definitions for AvCapSlot */
+#define AV_RW_WRITER_BIT   (1ULL << 63)
+#define AV_RW_READER_MASK  0x00000000FFFFFFFFULL
+#define AV_RW_EPOCH_SHIFT  32u
+#define AV_RW_EPOCH_MASK   0x7FFFFFFF00000000ULL
+
+/* Atomic AvVoucher.meta bit packing */
+#define AV_VMETA_ACTIVE      (1ULL << 0)
+#define AV_VMETA_KERNEL_ONLY (1ULL << 1)
+#define AV_VMETA_DRAINING    (1ULL << 2)
+
+static inline uint64_t av_vmeta_pack_ex(bool active, bool kernel_only, bool draining,
+                                        uint8_t tid, uint16_t gen) {
+    return (active ? AV_VMETA_ACTIVE : 0ULL) |
+           (kernel_only ? AV_VMETA_KERNEL_ONLY : 0ULL) |
+           (draining ? AV_VMETA_DRAINING : 0ULL) |
+           ((uint64_t)tid << 8) |
+           ((uint64_t)gen << 16);
+}
+static inline uint64_t av_vmeta_pack(bool active, bool kernel_only, uint8_t tid, uint16_t gen) {
+    return av_vmeta_pack_ex(active, kernel_only, false, tid, gen);
+}
+static inline bool     av_vmeta_active(uint64_t m)      { return (m & AV_VMETA_ACTIVE) != 0ULL; }
+static inline bool     av_vmeta_kernel_only(uint64_t m) { return (m & AV_VMETA_KERNEL_ONLY) != 0ULL; }
+static inline bool     av_vmeta_draining(uint64_t m)    { return (m & AV_VMETA_DRAINING) != 0ULL; }
+static inline uint8_t  av_vmeta_tenant(uint64_t m)      { return (uint8_t)((m >> 8) & 0xFFu); }
+static inline uint16_t av_vmeta_gen(uint64_t m)         { return (uint16_t)((m >> 16) & 0xFFFFu); }
+
+static inline void av_cpu_relax(void) {
+#if defined(__x86_64__) || defined(__i386__)
+    __asm__ __volatile__("pause" ::: "memory");
+#else
+    sched_yield();
+#endif
+}
+
+static inline void av_spin_lock(_Atomic uint32_t *lk) {
+    uint32_t spins = 0u;
+    while (atomic_exchange_explicit(lk, 1u, memory_order_acquire) != 0u) {
+        while (atomic_load_explicit(lk, memory_order_relaxed) != 0u) {
+            av_cpu_relax();
+            if ((++spins & 0x3FFu) == 0u) sched_yield();
+        }
+    }
+}
+
+static inline void av_spin_unlock(_Atomic uint32_t *lk) {
+    atomic_store_explicit(lk, 0u, memory_order_release);
+}
+
+static inline uint64_t av_rdtscp_cycles(void) {
+#if defined(__x86_64__) || defined(__i386__)
+    uint32_t lo = 0, hi = 0, aux = 0;
+    __asm__ __volatile__("rdtscp" : "=a"(lo), "=d"(hi), "=c"(aux) :: "memory");
+    return ((uint64_t)hi << 32) | (uint64_t)lo;
+#else
+    return av_now_ns();
+#endif
+}
+
+static inline uint64_t av_fnv1a_64(const void *data, size_t len) {
+    const uint8_t *p = (const uint8_t *)data;
+    uint64_t h = 14695981039346656037ULL;
+    for (size_t i = 0; i < len; i++) {
+        h ^= (uint64_t)p[i];
+        h *= 1099511628211ULL;
+    }
+    return h;
+}
+
+/* Volatile-barrier secret wiping (cannot be eliminated by compiler DSE) */
+static void av_secure_zero(void *ptr, size_t len) {
+    if (!ptr || len == 0) return;
+    volatile uint8_t *p = (volatile uint8_t *)ptr;
+    while (len--) {
+        *p++ = 0u;
+    }
+    __asm__ __volatile__("" : : "r"(ptr) : "memory");
+}
+
+/* Constant-time byte comparison (blocks timing side-channels on digests/keys) */
+__attribute__((noinline))
+static bool av_ct_eq(const uint8_t *a, const uint8_t *b, size_t len) {
+    volatile uint8_t diff = 0u;
+    for (size_t i = 0; i < len; i++) {
+        diff = (uint8_t)(diff | (uint8_t)(a[i] ^ b[i]));
+    }
+    return diff == 0u;
+}
+
+/* Deliberately leaky byte comparison used ONLY as Dudect positive calibration control */
+__attribute__((noinline))
+static bool av_leaky_early_cmp_control(const uint8_t *a, const uint8_t *b, size_t len) {
+    for (size_t i = 0; i < len; i++) {
+        if (a[i] != b[i]) return false;
+    }
+    return true;
+}
+
+static void av_put_le32(uint8_t *dst, uint32_t v) {
+    dst[0] = (uint8_t)(v & 0xFFu);
+    dst[1] = (uint8_t)((v >> 8) & 0xFFu);
+    dst[2] = (uint8_t)((v >> 16) & 0xFFu);
+    dst[3] = (uint8_t)((v >> 24) & 0xFFu);
+}
+
+static void av_put_le64(uint8_t *dst, uint64_t v) {
+    for (unsigned i = 0; i < 8u; i++) {
+        dst[i] = (uint8_t)((v >> (i * 8u)) & 0xFFu);
+    }
+}
+
+/* Fail-closed OS CSPRNG via Linux getrandom(2) with /dev/urandom fallback */
+static int av_os_random_bytes(uint8_t *buf, size_t len) {
+#ifdef SYS_getrandom
+    size_t got = 0;
+    while (got < len) {
+        long r = syscall(SYS_getrandom, buf + got, len - got, 0);
+        if (r > 0) { got += (size_t)r; continue; }
+        if (r < 0 && errno == EINTR) continue;
+        break;
+    }
+    if (got == len) return 0;
+#endif
+    int fd = open("/dev/urandom", O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return -1;
+    size_t off = 0;
+    while (off < len) {
+        ssize_t r = read(fd, buf + off, len - off);
+        if (r > 0) { off += (size_t)r; continue; }
+        if (r < 0 && errno == EINTR) continue;
+        close(fd);
+        return -1;
+    }
+    close(fd);
+    return 0;
+}
+
+static inline void av_cpuid(uint32_t leaf, uint32_t subleaf,
+                            uint32_t *eax, uint32_t *ebx,
+                            uint32_t *ecx, uint32_t *edx) {
+#if defined(__x86_64__) || defined(__i386__)
+    __asm__ __volatile__(
+        "cpuid"
+        : "=a"(*eax), "=b"(*ebx), "=c"(*ecx), "=d"(*edx)
+        : "a"(leaf), "c"(subleaf)
+    );
+#else
+    (void)leaf; (void)subleaf;
+    *eax = *ebx = *ecx = *edx = 0u;
+#endif
+}
+
+static bool av_has_ospke_cached(void) {
+    static _Atomic int g_ospke_state = 0; /* 0=unprobed, 1=no, 2=yes */
+    int s = atomic_load_explicit(&g_ospke_state, memory_order_acquire);
+    if (s != 0) return (s == 2);
+    uint32_t eax = 0, ebx = 0, ecx = 0, edx = 0;
+    av_cpuid(0u, 0u, &eax, &ebx, &ecx, &edx);
+    bool ok = false;
+    if (eax >= 7u) {
+        av_cpuid(7u, 0u, &eax, &ebx, &ecx, &edx);
+        bool pku = ((ecx >> 3) & 1u) != 0u;
+        bool ospke = ((ecx >> 4) & 1u) != 0u;
+        ok = (pku && ospke);
+    }
+    atomic_store_explicit(&g_ospke_state, ok ? 2 : 1, memory_order_release);
+    return ok;
+}
+
+/* =========================================================================
+ * Multi-Tier Hardware Isolation Probe, TIER2 MMU Self-Test & Audited WRPKRU
+ * ========================================================================= */
+AV_API AvHwIsoProbe av_probe_hw_isolation(void) {
+    AvHwIsoProbe p;
+    memset(&p, 0, sizeof(p));
+
+    uint32_t eax = 0, ebx = 0, ecx = 0, edx = 0;
+    av_cpuid(0u, 0u, &eax, &ebx, &ecx, &edx);
+    uint32_t max_leaf = eax;
+    if (max_leaf >= 7u) {
+        av_cpuid(7u, 0u, &eax, &ebx, &ecx, &edx);
+        p.cpuid_avx2   = ((ebx >> 5) & 1u) != 0u;
+        p.cpuid_sha_ni = ((ebx >> 29) & 1u) != 0u;
+        p.cpuid_pku    = ((ecx >> 3) & 1u) != 0u;
+        p.cpuid_ospke  = ((ecx >> 4) & 1u) != 0u;
+    }
+    av_cpuid(0x80000000u, 0u, &eax, &ebx, &ecx, &edx);
+    if (eax >= 0x80000001u) {
+        av_cpuid(0x80000001u, 0u, &eax, &ebx, &ecx, &edx);
+        p.cpuid_rdtscp = ((edx >> 27) & 1u) != 0u;
+    }
+
+    errno = 0;
+    long pk = syscall(SYS_pkey_alloc, 0UL, 0UL);
+    if (pk >= 0) {
+        p.pkey_alloc_ok = true;
+        syscall(SYS_pkey_free, (unsigned long)pk);
+    } else {
+        p.pkey_alloc_ok = false;
+        p.probe_errno = errno;
+    }
+
+    p.hw_pku_available = (p.cpuid_pku && p.cpuid_ospke && p.pkey_alloc_ok);
+    if (p.hw_pku_available) {
+        p.highest_active_tier = AV_ISO_TIER3_HW_PKU_WRPKRU;
+        snprintf(p.status_tag, sizeof(p.status_tag), "TIER3_HW_PKU_WRPKRU_ACTIVE");
+    } else if (!p.cpuid_ospke) {
+        p.highest_active_tier = AV_ISO_TIER2_MMU_MPROTECT;
+        snprintf(p.status_tag, sizeof(p.status_tag), "TIER2_MMU_SPECTRE_ACTIVE_NO_HW_PKU");
+    } else {
+        p.highest_active_tier = AV_ISO_TIER2_MMU_MPROTECT;
+        snprintf(p.status_tag, sizeof(p.status_tag), "TIER2_MMU_PKEY_ALLOC_ERR_%d", p.probe_errno);
+    }
+    return p;
+}
+
+/* Audited hardware PKU WRPKRU trampoline (emits rdpkru / wrpkru / lfence).
+ * SEC-32: Checks cached CPUID PKU+OSPKE before executing RDPKRU/WRPKRU so calling on
+ * non-PKU CPUs fails closed (returns 0 without calling fn) instead of raising SIGILL.
+ * Restores saved_pkru when host_pkru_restore == AV_PKRU_RESTORE_SAVED.
+ */
+AV_API __attribute__((noinline))
+uint64_t av_pku_wrpkru_gate(uint64_t (*fn)(uint64_t), uint64_t arg,
+                            uint32_t tenant_pkru_mask, uint32_t host_pkru_restore) {
+    if (!fn) return 0ULL;
+#if defined(__x86_64__)
+    if (!av_has_ospke_cached()) {
+        return 0ULL;
+    }
+    uint32_t saved_pkru = 0u;
+    uint32_t edx_zero = 0u;
+    __asm__ __volatile__(
+        "xor %%ecx, %%ecx\n\t"
+        "rdpkru\n\t"
+        : "=a"(saved_pkru), "=d"(edx_zero)
+        :
+        : "rcx", "memory"
+    );
+    (void)edx_zero;
+    uint32_t restore_val = (host_pkru_restore == AV_PKRU_RESTORE_SAVED)
+                               ? saved_pkru
+                               : host_pkru_restore;
+    __asm__ __volatile__(
+        "xor %%ecx, %%ecx\n\t"
+        "xor %%edx, %%edx\n\t"
+        "wrpkru\n\t"
+        "lfence\n\t"
+        :
+        : "a"(tenant_pkru_mask)
+        : "rcx", "rdx", "memory"
+    );
+    uint64_t res = fn(arg);
+    __asm__ __volatile__(
+        "xor %%ecx, %%ecx\n\t"
+        "xor %%edx, %%edx\n\t"
+        "wrpkru\n\t"
+        "lfence\n\t"
+        :
+        : "a"(restore_val)
+        : "rcx", "rdx", "memory"
+    );
+    return res;
+#else
+    (void)tenant_pkru_mask;
+    (void)host_pkru_restore;
+    return 0ULL;
+#endif
+}
+
+/* SEC-31: Thread-safe TIER2 live hardware MMU SIGSEGV enforcement verification.
+ * Runs the mprotect(PROT_NONE) probe inside a short-lived forked child process so
+ * parent process-wide SIGSEGV handlers and multi-threaded workers are never disturbed.
+ */
+AV_API bool av_verify_tier2_mmu_fault(AvVisor *v, uint8_t tenant_id) {
+    if (!v || tenant_id >= AV_MAX_TENANTS) return false;
+    uint32_t tidx = av_nospec_index(tenant_id, AV_MAX_TENANTS);
+    if (!v->tenants[tidx].active) return false;
+
+    pid_t pid = fork();
+    if (pid < 0) return false;
+    if (pid == 0) {
+        long ps_l = sysconf(_SC_PAGESIZE);
+        size_t ps = (ps_l > 0) ? (size_t)ps_l : 4096u;
+        void *page = mmap(NULL, ps, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        if (page == MAP_FAILED) _exit(10);
+        volatile uint8_t *p = (volatile uint8_t *)page;
+        p[0] = 0xA5u;
+        if (mprotect(page, ps, PROT_NONE) != 0) _exit(11);
+        /* Reset SIGSEGV to SIG_DFL inside child so hardware MMU trap terminates with SIGSEGV */
+        struct sigaction sa;
+        memset(&sa, 0, sizeof(sa));
+        sa.sa_handler = SIG_DFL;
+        sigemptyset(&sa.sa_mask);
+        (void)sigaction(SIGSEGV, &sa, NULL);
+        volatile uint8_t probe = p[0];
+        (void)probe;
+        _exit(12); /* Failed to trap */
+    }
+
+    int st = 0;
+    pid_t wr;
+    do { wr = waitpid(pid, &st, 0); } while (wr < 0 && errno == EINTR);
+    return (wr == pid && WIFSIGNALED(st) && WTERMSIG(st) == SIGSEGV);
+}
+
+/* =========================================================================
+ * Tamper-Evident SHA-256 Cryptographic Audit Hash Chain
+ * ========================================================================= */
+static void av_audit_hash_step(const uint8_t prev_hash[32], const AvAuditEvent *ev,
+                               uint8_t out_hash[32]) {
+    static const char TAG[18] = "AUFHEBER-V4-AUDIT";
+    uint8_t buf[18u + 32u + 8u + 4u + 1u + 4u + 32u];
+    size_t pos = 0;
+    memcpy(buf + pos, TAG, sizeof(TAG)); pos += sizeof(TAG);
+    memcpy(buf + pos, prev_hash, 32u); pos += 32u;
+    av_put_le64(buf + pos, ev->seq); pos += 8u;
+    av_put_le32(buf + pos, ev->kind); pos += 4u;
+    buf[pos++] = ev->tenant_id;
+    av_put_le32(buf + pos, ev->target_id); pos += 4u;
+    memcpy(buf + pos, ev->detail_sha256, 32u); pos += 32u;
+    ns_sha256(buf, pos, out_hash);
+}
+
+/* Caller MUST hold v->ctrl_lock (SEC-27) */
+static void av_audit_append_locked(AvVisor *v, AvAuditEventKind kind, uint8_t tenant_id,
+                                   uint32_t target_id, const uint8_t detail_sha256[32]) {
+    if (!v) return;
+    v->audit_total_events++;
+    if (v->audit_count >= AV_AUDIT_LOG_CAP) {
+        atomic_fetch_add_explicit(&v->audit_dropped, 1ULL, memory_order_relaxed);
+        return;
+    }
+    AvAuditEvent *ev = &v->audit_log[v->audit_count];
+    ev->seq = (uint64_t)v->audit_count + 1ULL;
+    ev->kind = (uint32_t)kind;
+    ev->tenant_id = tenant_id;
+    ev->target_id = target_id;
+    if (detail_sha256) {
+        memcpy(ev->detail_sha256, detail_sha256, 32u);
+    } else {
+        memset(ev->detail_sha256, 0, 32u);
+    }
+    av_audit_hash_step(v->audit_head_sha256, ev, ev->chain_sha256);
+    memcpy(v->audit_head_sha256, ev->chain_sha256, 32u);
+    v->audit_count++;
+}
+
+AV_API AvStatus av_audit_chain_verify(const AvVisor *v, uint32_t *out_events,
+                                      uint8_t out_head[32]) {
+    if (!v || !v->ctrl_lock_inited) return AV_ERR_INVALID_ARG;
+    pthread_mutex_t *lk = (pthread_mutex_t *)&v->ctrl_lock;
+    pthread_mutex_lock(lk);
+    if (v->audit_count > AV_AUDIT_LOG_CAP) {
+        pthread_mutex_unlock(lk);
+        return AV_ERR_INVALID_ARG;
+    }
+    uint8_t running[32];
+    memset(running, 0, sizeof(running));
+    for (uint32_t i = 0; i < v->audit_count; i++) {
+        const AvAuditEvent *ev = &v->audit_log[i];
+        if (ev->seq != (uint64_t)i + 1ULL) {
+            pthread_mutex_unlock(lk);
+            return AV_ERR_AUDIT_TAMPERED;
+        }
+        uint8_t expected[32];
+        av_audit_hash_step(running, ev, expected);
+        if (!av_ct_eq(expected, ev->chain_sha256, 32u)) {
+            pthread_mutex_unlock(lk);
+            return AV_ERR_AUDIT_TAMPERED;
+        }
+        memcpy(running, expected, 32u);
+    }
+    if (!av_ct_eq(running, v->audit_head_sha256, 32u)) {
+        pthread_mutex_unlock(lk);
+        return AV_ERR_AUDIT_TAMPERED;
+    }
+    uint32_t ev_count = v->audit_count;
+    pthread_mutex_unlock(lk);
+    if (out_events) *out_events = ev_count;
+    if (out_head) memcpy(out_head, running, 32u);
+    return AV_OK;
+}
+
+/* =========================================================================
+ * Version & Clocks
+ * ========================================================================= */
+AV_API uint32_t av_visor_abi_version(void) {
+    return (AV_VERSION_MAJOR << 16) | (AV_VERSION_MINOR << 8) | AV_VERSION_PATCH;
+}
+
+AV_API uint64_t av_now_ns(void) {
+    struct timespec ts;
+#ifdef CLOCK_MONOTONIC_RAW
+    clock_gettime(CLOCK_MONOTONIC_RAW, &ts);
+#else
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+#endif
+    return (uint64_t)ts.tv_sec * 1000000000ULL + (uint64_t)ts.tv_nsec;
+}
+
+static size_t av_page_size(void) {
+    long ps = sysconf(_SC_PAGESIZE);
+    return (ps > 0) ? (size_t)ps : 4096u;
+}
+
+/* =========================================================================
+ * Atomic Slot Locking (Quiescent Drain for DAD Swaps & Stateful Caps)
+ * Lock Hierarchy: ctrl_lock -> slot_lock_exclusive (NEVER reverse)
+ * ========================================================================= */
+static void av_slot_lock_exclusive(AvCapSlot *slot) {
+    uint32_t spins = 0;
+    for (;;) {
+        uint64_t s = atomic_load_explicit(&slot->rw_state, memory_order_relaxed);
+        if ((s & AV_RW_WRITER_BIT) != 0ULL) {
+            av_cpu_relax();
+            if ((++spins & 0x3FFu) == 0u) sched_yield();
+            continue;
+        }
+        if (atomic_compare_exchange_weak_explicit(
+                &slot->rw_state, &s, s | AV_RW_WRITER_BIT,
+                memory_order_acquire, memory_order_relaxed)) {
+            break;
+        }
+    }
+    spins = 0;
+    while ((atomic_load_explicit(&slot->rw_state, memory_order_acquire) & AV_RW_READER_MASK) != 0ULL) {
+        av_cpu_relax();
+        if ((++spins & 0x3FFu) == 0u) sched_yield();
+    }
+}
+
+static void av_slot_unlock_exclusive(AvCapSlot *slot, bool bump_epoch) {
+    uint64_t s = atomic_load_explicit(&slot->rw_state, memory_order_relaxed);
+    uint64_t epoch = (s & AV_RW_EPOCH_MASK) >> AV_RW_EPOCH_SHIFT;
+    if (bump_epoch) {
+        epoch = (epoch + 1ULL) & 0x7FFFFFFFULL;
+    }
+    uint64_t next = (epoch << AV_RW_EPOCH_SHIFT);
+    atomic_store_explicit(&slot->rw_state, next, memory_order_release);
+}
+
+static void av_slot_lock_shared(AvCapSlot *slot) {
+    uint32_t spins = 0;
+    for (;;) {
+        uint64_t s = atomic_load_explicit(&slot->rw_state, memory_order_relaxed);
+        if ((s & AV_RW_WRITER_BIT) != 0ULL || (s & AV_RW_READER_MASK) >= 0xFFFFFFFEULL) {
+            av_cpu_relax();
+            if ((++spins & 0x3FFu) == 0u) sched_yield();
+            continue;
+        }
+        if (atomic_compare_exchange_weak_explicit(
+                &slot->rw_state, &s, s + 1ULL,
+                memory_order_acquire, memory_order_relaxed)) {
+            return;
+        }
+    }
+}
+
+static void av_slot_unlock_shared(AvCapSlot *slot) {
+    atomic_fetch_sub_explicit(&slot->rw_state, 1ULL, memory_order_release);
+}
+
+/* Tier-0 Atomic Non-Oracle Fault Accounting.
+ * INVARIANT: Caller MUST NOT hold v->ctrl_lock or any AvCapSlot lock!
+ */
+static void av_fuse_record_fault(AvVisor *v, uint8_t tid, int kind) {
+    if (!v || tid >= AV_MAX_TENANTS) return;
+    uint32_t idx = av_nospec_index(tid, AV_MAX_TENANTS);
+    if (!v->tenants[idx].active) return;
+    AvTenant *t = &v->tenants[idx];
+    atomic_fetch_add_explicit(&v->total_security_blocks, 1ULL, memory_order_relaxed);
+    uint32_t faults = atomic_fetch_add_explicit(&t->fuse.fault_count, 1u, memory_order_acq_rel) + 1u;
+    if (kind == 1) atomic_fetch_add_explicit(&t->fuse.syscall_escape_blocks, 1u, memory_order_relaxed);
+    else if (kind == 2) atomic_fetch_add_explicit(&t->fuse.oob_blocks, 1u, memory_order_relaxed);
+    else if (kind == 3) atomic_fetch_add_explicit(&t->fuse.stale_gen_blocks, 1u, memory_order_relaxed);
+    else if (kind == 4) atomic_fetch_add_explicit(&t->fuse.cross_tenant_blocks, 1u, memory_order_relaxed);
+    else if (kind == 5) atomic_fetch_add_explicit(&t->fuse.fuel_traps, 1u, memory_order_relaxed);
+
+    if (t->fuse.b_max_faults > 0 && faults >= t->fuse.b_max_faults &&
+        !atomic_load_explicit(&t->fuse.tripped, memory_order_acquire)) {
+        (void)av_tenant_quarantine(v, tid);
+    }
+}
+
+/* =========================================================================
+ * SEC-24: Contract & SolV5CapEnv Runtime Capacity Binding Validation
+ * ========================================================================= */
+static AvStatus av_validate_contract_only(const StellaV5Contract *ct) {
+    if (!ct) return AV_ERR_INVALID_ARG;
+    if (ct->decode_only_mode != 0u) return AV_ERR_INVALID_ARG;
+    if (ct->n_slices > V5_MAX_SLICES || ct->n_dicts > V5_MAX_DICTS) return AV_ERR_CONTRACT_MISMATCH;
+    for (uint32_t i = 0; i < ct->n_slices; i++) {
+        uint8_t esz = ct->slice_elem_size[i];
+        if (esz != 1u && esz != 2u && esz != 4u && esz != 8u) return AV_ERR_CONTRACT_MISMATCH;
+        if (ct->slice_cap_bytes[i] < 0) return AV_ERR_CONTRACT_MISMATCH;
+        if (((uint64_t)ct->slice_cap_bytes[i] % (uint64_t)esz) != 0ULL) return AV_ERR_CONTRACT_MISMATCH;
+    }
+    return AV_OK;
+}
+
+static AvStatus av_validate_contract_and_env(const StellaV5Contract *ct, const SolV5CapEnv *env) {
+    AvStatus st = av_validate_contract_only(ct);
+    if (st != AV_OK) return st;
+    if (!env) {
+        /* If contract declares any slices or dicts, a non-NULL env is required when executing */
+        return (ct->n_slices == 0u && ct->n_dicts == 0u) ? AV_OK : AV_ERR_CONTRACT_MISMATCH;
+    }
+    for (uint32_t i = 0; i < ct->n_slices; i++) {
+        const SolV5Slice *sl = &env->slices[i];
+        uint64_t esz = (uint64_t)ct->slice_elem_size[i];
+        uint64_t req_bytes = (uint64_t)ct->slice_cap_bytes[i];
+        if (sl->len < 0 || sl->cap < 0 || sl->len > sl->cap) return AV_ERR_CONTRACT_MISMATCH;
+        if ((uint64_t)sl->cap > UINT64_MAX / esz) return AV_ERR_OVERFLOW;
+        uint64_t actual_cap_bytes = (uint64_t)sl->cap * esz;
+        if (actual_cap_bytes < req_bytes) return AV_ERR_CONTRACT_MISMATCH;
+        if ((req_bytes > 0ULL || sl->len > 0) && sl->data == NULL) return AV_ERR_CONTRACT_MISMATCH;
+    }
+    for (uint32_t d = 0; d < ct->n_dicts; d++) {
+        const SolV5Dict *dk = &env->dicts[d];
+        if (dk->entry_cap < 0 || dk->entry_len < 0 || dk->live_count < 0) return AV_ERR_CONTRACT_MISMATCH;
+        if (dk->entry_len > dk->entry_cap || dk->live_count > dk->entry_len) return AV_ERR_CONTRACT_MISMATCH;
+        if ((uint64_t)dk->entry_cap > UINT64_MAX / sizeof(SolV5DictEntry)) return AV_ERR_OVERFLOW;
+        if (dk->entry_cap > 0 && dk->entries == NULL) return AV_ERR_CONTRACT_MISMATCH;
+        if (dk->slots == NULL) return AV_ERR_CONTRACT_MISMATCH;
+        /* slot_mask must be (2^k - 1) so masked indices stay in [0, 2^k - 1] */
+        if (((dk->slot_mask + 1ULL) & dk->slot_mask) != 0ULL) return AV_ERR_CONTRACT_MISMATCH;
+    }
+    return AV_OK;
+}
+
+/* =========================================================================
+ * Lifecycle
+ * ========================================================================= */
+AV_API AvStatus av_visor_init(AvVisor *v, bool strict_baremetal) {
+    if (!v) return AV_ERR_INVALID_ARG;
+    memset(v, 0, sizeof(*v));
+    if (pthread_mutex_init(&v->ctrl_lock, NULL) != 0) {
+        return AV_ERR_ALLOC;
+    }
+    v->ctrl_lock_inited = true;
+
+    for (uint32_t i = 0; i < AV_RECEIPT_BUCKETS; i++) {
+        v->receipt_buckets[i] = -1;
+    }
+    v->strict_baremetal = strict_baremetal;
+    v->posture = alkahest_seal_probe_kernel();
+    v->hw_iso = av_probe_hw_isolation();
+
+    if (ns_crypto_selftest() != 0) {
+        v->crypto_selftest_ok = false;
+        pthread_mutex_destroy(&v->ctrl_lock);
+        v->ctrl_lock_inited = false;
+        return AV_ERR_CRYPTO_SELFTEST;
+    }
+    v->crypto_selftest_ok = true;
+
+    if (av_os_random_bytes(v->ed25519_seed, sizeof(v->ed25519_seed)) != 0) {
+        av_secure_zero(v->ed25519_seed, sizeof(v->ed25519_seed));
+        pthread_mutex_destroy(&v->ctrl_lock);
+        v->ctrl_lock_inited = false;
+        return AV_ERR_ENTROPY_FAIL;
+    }
+    ns_ed25519_publickey(v->ed25519_seed, v->ed25519_pk);
+    return AV_OK;
+}
+
+AV_API void av_visor_destroy(AvVisor *v) {
+    if (!v) return;
+    for (uint32_t i = 0; i < AV_MAX_VOUCHERS; i++) {
+        uint64_t m = atomic_load_explicit(&v->vouchers[i].meta, memory_order_acquire);
+        if ((av_vmeta_active(m) || av_vmeta_draining(m)) && v->vouchers[i].alloc_base) {
+            atomic_store_explicit(&v->vouchers[i].rights, 0ULL, memory_order_release);
+            atomic_store_explicit(&v->vouchers[i].meta, 0ULL, memory_order_release);
+            while (atomic_load_explicit(&v->vouchers[i].active_ops, memory_order_acquire) != 0u) {
+                av_cpu_relax();
+            }
+            if (v->vouchers[i].payload && v->vouchers[i].payload_len > 0) {
+                size_t ps = av_page_size();
+                size_t payload_bytes = ((size_t)v->vouchers[i].payload_len + ps - 1u) / ps * ps;
+                if (mprotect(v->vouchers[i].payload, payload_bytes, PROT_READ | PROT_WRITE) == 0) {
+                    av_secure_zero(v->vouchers[i].payload, v->vouchers[i].payload_len);
+                }
+                (void)madvise(v->vouchers[i].payload, payload_bytes, MADV_DONTNEED);
+            }
+            munmap(v->vouchers[i].alloc_base, v->vouchers[i].alloc_len);
+            v->vouchers[i].alloc_base = NULL;
+            v->vouchers[i].payload = NULL;
+        }
+    }
+    for (uint32_t c = 0; c < AV_MAX_CAPS; c++) {
+        for (uint32_t b = 0; b < 2u; b++) {
+            if (v->builds[c][b].valid) {
+                alkahest_seal_release(&v->builds[c][b].sealed);
+                v->builds[c][b].valid = false;
+            }
+        }
+    }
+    for (uint32_t br = 0; br < AV_MAX_BRIDGES; br++) {
+        if (v->bridges[br].valid) {
+            alkahest_seal_release(&v->bridges[br].sealed);
+            v->bridges[br].valid = false;
+        }
+    }
+    av_secure_zero(v->ed25519_seed, sizeof(v->ed25519_seed));
+    av_secure_zero(v->ed25519_pk, sizeof(v->ed25519_pk));
+    if (v->ctrl_lock_inited) {
+        pthread_mutex_destroy(&v->ctrl_lock);
+        v->ctrl_lock_inited = false;
+    }
+}
+
+/* =========================================================================
+ * Tenant Management & Tier-0 Non-Oracle Circuit Breaker
+ * ========================================================================= */
+AV_API AvStatus av_tenant_create(AvVisor *v, const char *name, uint64_t rights_mask,
+                                 uint32_t fuse_b_max, uint8_t *out_tenant_id) {
+    if (!v || !v->ctrl_lock_inited || !name || !out_tenant_id) return AV_ERR_INVALID_ARG;
+    pthread_mutex_lock(&v->ctrl_lock);
+    for (uint8_t i = 0; i < AV_MAX_TENANTS; i++) {
+        if (!v->tenants[i].active) {
+            AvTenant *t = &v->tenants[i];
+            memset(t, 0, sizeof(*t));
+            t->active = true;
+            t->tenant_id = i;
+            t->virtual_pid = 1000u + (uint32_t)i;
+            atomic_store_explicit(&t->rights_mask, rights_mask, memory_order_release);
+            t->fuse.b_max_faults = fuse_b_max;
+            atomic_store_explicit(&t->fuse.tripped, false, memory_order_release);
+            snprintf(t->name, sizeof(t->name), "%s", name);
+            *out_tenant_id = i;
+            pthread_mutex_unlock(&v->ctrl_lock);
+            return AV_OK;
+        }
+    }
+    pthread_mutex_unlock(&v->ctrl_lock);
+    return AV_ERR_CAPACITY;
+}
+
+AV_API AvStatus av_tenant_quarantine(AvVisor *v, uint8_t tenant_id) {
+    if (!v || !v->ctrl_lock_inited || tenant_id >= AV_MAX_TENANTS) return AV_ERR_INVALID_ARG;
+    uint32_t tidx = av_nospec_index(tenant_id, AV_MAX_TENANTS);
+
+    pthread_mutex_lock(&v->ctrl_lock);
+    if (!v->tenants[tidx].active) {
+        pthread_mutex_unlock(&v->ctrl_lock);
+        return AV_ERR_INVALID_ARG;
+    }
+
+    AvTenant *t = &v->tenants[tidx];
+    bool already = atomic_exchange_explicit(&t->fuse.tripped, true, memory_order_acq_rel);
+    atomic_store_explicit(&t->rights_mask, 0ULL, memory_order_release);
+
+    /* Atomically invalidate all tenant vouchers */
+    for (uint32_t i = 0; i < AV_MAX_VOUCHERS; i++) {
+        uint64_t m = atomic_load_explicit(&v->vouchers[i].meta, memory_order_acquire);
+        if (av_vmeta_active(m) && av_vmeta_tenant(m) == tenant_id) {
+            uint16_t ng = (uint16_t)(av_vmeta_gen(m) + 1u);
+            if (ng == 0u) ng = 1u;
+            uint64_t nm = av_vmeta_pack(true, av_vmeta_kernel_only(m), tenant_id, ng);
+            atomic_store_explicit(&v->vouchers[i].rights, 0ULL, memory_order_release);
+            atomic_store_explicit(&v->vouchers[i].meta, nm, memory_order_release);
+        }
+    }
+    /* SEC-26: Synchronize capability slot revocation under exclusive slot lock */
+    for (uint32_t c = 0; c < AV_MAX_CAPS; c++) {
+        if (atomic_load_explicit(&v->caps[c].in_use, memory_order_acquire) &&
+            v->caps[c].tenant_id == tenant_id) {
+            av_slot_lock_exclusive(&v->caps[c]);
+            atomic_store_explicit(&v->caps[c].rights_mask, 0ULL, memory_order_release);
+            atomic_fetch_add_explicit(&v->caps[c].generation, 1u, memory_order_release);
+            av_slot_unlock_exclusive(&v->caps[c], true);
+        }
+    }
+    av_spec_barrier();
+    if (!already) {
+        uint8_t detail[32];
+        memset(detail, 0, sizeof(detail));
+        detail[0] = tenant_id;
+        av_audit_append_locked(v, AV_AUDIT_QUARANTINE, tenant_id, tenant_id, detail);
+    }
+    pthread_mutex_unlock(&v->ctrl_lock);
+    return AV_OK;
+}
+
+/* =========================================================================
+ * Guard-Paged Atomic Generation-Tagged Memory Vouchers (SEC-25 Pin-Drain)
+ * ========================================================================= */
+static AvStatus av_voucher_alloc_internal(AvVisor *v, uint8_t tenant_id, const char *label,
+                                          uint32_t len, uint64_t rights, bool kernel_only,
+                                          AvVoucherHandle *out_handle) {
+    if (!v || !v->ctrl_lock_inited || !label || !out_handle || len == 0) return AV_ERR_INVALID_ARG;
+    if (tenant_id >= AV_MAX_TENANTS) return AV_ERR_INVALID_ARG;
+    uint32_t tidx = av_nospec_index(tenant_id, AV_MAX_TENANTS);
+    if (!v->tenants[tidx].active) return AV_ERR_INVALID_ARG;
+    if (atomic_load_explicit(&v->tenants[tidx].fuse.tripped, memory_order_acquire))
+        return AV_ERR_QUARANTINED;
+
+    size_t ps = av_page_size();
+    if ((size_t)len > SIZE_MAX - 3u * ps) return AV_ERR_OVERFLOW;
+    size_t payload_pages = ((size_t)len + ps - 1u) / ps;
+    size_t payload_bytes = payload_pages * ps;
+    size_t total_len = payload_bytes + 2u * ps; /* [PROT_NONE][payload][PROT_NONE] */
+
+    void *base = mmap(NULL, total_len, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (base == MAP_FAILED) return AV_ERR_ALLOC;
+
+    uint8_t *payload = (uint8_t *)base + ps;
+    int prot = PROT_READ | ((rights & AV_RIGHT_WRITE) ? PROT_WRITE : 0);
+    if (mprotect(payload, payload_bytes, PROT_READ | PROT_WRITE) != 0) {
+        munmap(base, total_len);
+        return AV_ERR_ALLOC;
+    }
+    memset(payload, 0, payload_bytes);
+    if (prot != (PROT_READ | PROT_WRITE)) {
+        if (mprotect(payload, payload_bytes, prot) != 0) {
+            munmap(base, total_len);
+            return AV_ERR_ALLOC;
+        }
+    }
+
+    /* SEC-25: Synchronize slot reservation under ctrl_lock, skipping draining slots */
+    pthread_mutex_lock(&v->ctrl_lock);
+    if (atomic_load_explicit(&v->tenants[tidx].fuse.tripped, memory_order_acquire)) {
+        pthread_mutex_unlock(&v->ctrl_lock);
+        munmap(base, total_len);
+        return AV_ERR_QUARANTINED;
+    }
+    uint8_t slot = 0xFFu;
+    for (uint8_t i = 0; i < AV_MAX_VOUCHERS; i++) {
+        uint64_t m = atomic_load_explicit(&v->vouchers[i].meta, memory_order_acquire);
+        if (!av_vmeta_active(m) && !av_vmeta_draining(m)) {
+            slot = i;
+            break;
+        }
+    }
+    if (slot == 0xFFu) {
+        pthread_mutex_unlock(&v->ctrl_lock);
+        munmap(base, total_len);
+        return AV_ERR_CAPACITY;
+    }
+
+    AvVoucher *vd = &v->vouchers[slot];
+    uint64_t old_m = atomic_load_explicit(&vd->meta, memory_order_relaxed);
+    uint16_t gen = av_vmeta_gen(old_m);
+    gen = (gen == 0u) ? 1u : (uint16_t)(gen + 1u);
+    if (gen == 0u) gen = 1u;
+
+    vd->voucher_id = slot;
+    vd->alloc_base = base;
+    vd->alloc_len = total_len;
+    vd->payload = payload;
+    vd->payload_len = len;
+    atomic_store_explicit(&vd->active_ops, 0u, memory_order_relaxed);
+    snprintf(vd->label, sizeof(vd->label), "%s", label);
+    atomic_store_explicit(&vd->rights, rights, memory_order_release);
+    atomic_store_explicit(&vd->meta, av_vmeta_pack(true, kernel_only, tenant_id, gen), memory_order_release);
+    pthread_mutex_unlock(&v->ctrl_lock);
+
+    *out_handle = av_make_handle(tenant_id, slot, gen, 0u);
+    return AV_OK;
+}
+
+AV_API AvStatus av_voucher_alloc(AvVisor *v, uint8_t tenant_id, const char *label,
+                                 uint32_t len, uint64_t rights, AvVoucherHandle *out_handle) {
+    return av_voucher_alloc_internal(v, tenant_id, label, len, rights, false, out_handle);
+}
+
+AV_API AvStatus av_voucher_revoke(AvVisor *v, uint8_t caller_tenant, AvVoucherHandle handle,
+                                  uint16_t *out_new_gen) {
+    if (!v || !v->ctrl_lock_inited || caller_tenant >= AV_MAX_TENANTS) return AV_ERR_INVALID_ARG;
+    uint32_t tidx = av_nospec_index(caller_tenant, AV_MAX_TENANTS);
+    if (!v->tenants[tidx].active) return AV_ERR_INVALID_ARG;
+    if (atomic_load_explicit(&v->tenants[tidx].fuse.tripped, memory_order_acquire))
+        return AV_ERR_QUARANTINED;
+
+    uint8_t h_tid = av_handle_tenant(handle);
+    uint8_t vid   = av_handle_vid(handle);
+    uint16_t gen  = av_handle_gen(handle);
+
+    if (vid >= AV_MAX_VOUCHERS) return AV_ERR_INVALID_ARG;
+    uint32_t vidx = av_nospec_index(vid, AV_MAX_VOUCHERS);
+
+    int fault_kind = 0;
+    AvStatus err_st = AV_OK;
+    uint16_t ng = 0;
+
+    pthread_mutex_lock(&v->ctrl_lock);
+    AvVoucher *vd = &v->vouchers[vidx];
+    uint64_t m = atomic_load_explicit(&vd->meta, memory_order_acquire);
+    if (!av_vmeta_active(m)) {
+        err_st = AV_ERR_INVALID_ARG;
+    } else if (av_vmeta_kernel_only(m)) {
+        fault_kind = 2; err_st = AV_ERR_RIGHTS;
+    } else if (av_vmeta_tenant(m) != caller_tenant || h_tid != caller_tenant) {
+        fault_kind = 4; err_st = AV_ERR_TENANT_MISMATCH;
+    } else if (av_vmeta_gen(m) != gen) {
+        fault_kind = 3; err_st = AV_ERR_STALE_GEN;
+    } else {
+        ng = (uint16_t)(gen + 1u);
+        if (ng == 0u) ng = 1u;
+        atomic_store_explicit(&vd->meta, av_vmeta_pack(true, false, caller_tenant, ng), memory_order_release);
+    }
+    pthread_mutex_unlock(&v->ctrl_lock);
+
+    if (err_st != AV_OK) {
+        if (fault_kind != 0) av_fuse_record_fault(v, caller_tenant, fault_kind);
+        return err_st;
+    }
+    if (out_new_gen) *out_new_gen = ng;
+    return AV_OK;
+}
+
+AV_API AvStatus av_voucher_free(AvVisor *v, uint8_t caller_tenant, AvVoucherHandle handle) {
+    if (!v || !v->ctrl_lock_inited || caller_tenant >= AV_MAX_TENANTS) return AV_ERR_INVALID_ARG;
+    uint32_t tidx = av_nospec_index(caller_tenant, AV_MAX_TENANTS);
+    if (!v->tenants[tidx].active) return AV_ERR_INVALID_ARG;
+    if (atomic_load_explicit(&v->tenants[tidx].fuse.tripped, memory_order_acquire))
+        return AV_ERR_QUARANTINED;
+
+    uint8_t h_tid = av_handle_tenant(handle);
+    uint8_t vid   = av_handle_vid(handle);
+    uint16_t gen  = av_handle_gen(handle);
+
+    if (vid >= AV_MAX_VOUCHERS) return AV_ERR_INVALID_ARG;
+    uint32_t vidx = av_nospec_index(vid, AV_MAX_VOUCHERS);
+
+    int fault_kind = 0;
+    AvStatus err_st = AV_OK;
+    void *alloc_base = NULL;
+    size_t alloc_len = 0;
+    uint8_t *payload = NULL;
+    uint32_t payload_len = 0;
+    uint16_t ng = 0;
+
+    pthread_mutex_lock(&v->ctrl_lock);
+    AvVoucher *vd = &v->vouchers[vidx];
+    uint64_t m = atomic_load_explicit(&vd->meta, memory_order_acquire);
+    if (!av_vmeta_active(m)) {
+        err_st = AV_ERR_INVALID_ARG;
+    } else if (av_vmeta_kernel_only(m)) {
+        fault_kind = 2; err_st = AV_ERR_RIGHTS;
+    } else if (av_vmeta_tenant(m) != caller_tenant || h_tid != caller_tenant) {
+        fault_kind = 4; err_st = AV_ERR_TENANT_MISMATCH;
+    } else if (av_vmeta_gen(m) != gen) {
+        fault_kind = 3; err_st = AV_ERR_STALE_GEN;
+    } else {
+        ng = (uint16_t)(gen + 1u);
+        if (ng == 0u) ng = 1u;
+        /* Mark inactive + draining so new pins fail immediately and alloc cannot reuse slot yet */
+        atomic_store_explicit(&vd->rights, 0ULL, memory_order_release);
+        atomic_store_explicit(&vd->meta,
+                              av_vmeta_pack_ex(false, false, true, caller_tenant, ng),
+                              memory_order_release);
+        alloc_base = vd->alloc_base;
+        alloc_len = vd->alloc_len;
+        payload = vd->payload;
+        payload_len = vd->payload_len;
+        vd->alloc_base = NULL;
+        vd->alloc_len = 0;
+        vd->payload = NULL;
+        vd->payload_len = 0;
+    }
+    pthread_mutex_unlock(&v->ctrl_lock);
+
+    if (err_st != AV_OK) {
+        if (fault_kind != 0) av_fuse_record_fault(v, caller_tenant, fault_kind);
+        return err_st;
+    }
+
+    /* SEC-25: Quiescent drain — wait until every concurrent reader/writer unpins this voucher */
+    uint32_t spins = 0u;
+    while (atomic_load_explicit(&vd->active_ops, memory_order_acquire) != 0u) {
+        av_cpu_relax();
+        if ((++spins & 0x3FFu) == 0u) sched_yield();
+    }
+
+    if (payload && payload_len > 0) {
+        size_t ps = av_page_size();
+        size_t payload_bytes = ((size_t)payload_len + ps - 1u) / ps * ps;
+        if (mprotect(payload, payload_bytes, PROT_READ | PROT_WRITE) == 0) {
+            av_secure_zero(payload, payload_len);
+        }
+        (void)madvise(payload, payload_bytes, MADV_DONTNEED);
+    }
+    if (alloc_base) {
+        munmap(alloc_base, alloc_len);
+    }
+
+    /* Release draining bit so slot can be safely reused by future allocations */
+    atomic_store_explicit(&vd->meta, av_vmeta_pack(false, false, caller_tenant, ng), memory_order_release);
+    return AV_OK;
+}
+
+/* Lock-free voucher pin-and-resolve (SEC-25): prevents concurrent av_voucher_free UAF.
+ * On AV_OK, caller MUST call av_voucher_unpin(out_vd) when finished accessing *out_ptr.
+ */
+static inline AvStatus av_voucher_pin_fast(AvVisor *v, uint8_t caller_tenant,
+                                         AvVoucherHandle handle,
+                                         uint32_t nbytes, uint64_t req_rights,
+                                         bool allow_kernel_only,
+                                         void **out_ptr, AvVoucher **out_vd) {
+    uint8_t h_tid = av_handle_tenant(handle);
+    uint8_t vid   = av_handle_vid(handle);
+    uint16_t gen  = av_handle_gen(handle);
+    uint32_t off  = av_handle_off(handle);
+
+    if (vid >= AV_MAX_VOUCHERS) {
+        av_fuse_record_fault(v, caller_tenant, 2);
+        return AV_ERR_INVALID_ARG;
+    }
+    uint32_t vidx = av_nospec_index(vid, AV_MAX_VOUCHERS);
+    AvVoucher *vd = &v->vouchers[vidx];
+    uint64_t m = atomic_load_explicit(&vd->meta, memory_order_acquire);
+    if (!av_vmeta_active(m)) {
+        av_fuse_record_fault(v, caller_tenant, 2);
+        return AV_ERR_INVALID_ARG;
+    }
+    if (av_vmeta_kernel_only(m) && !allow_kernel_only) {
+        av_fuse_record_fault(v, caller_tenant, 2);
+        return AV_ERR_RIGHTS;
+    }
+    if (av_vmeta_tenant(m) != caller_tenant || h_tid != caller_tenant) {
+        av_fuse_record_fault(v, caller_tenant, 4);
+        return AV_ERR_TENANT_MISMATCH;
+    }
+    if (av_vmeta_gen(m) != gen) {
+        av_fuse_record_fault(v, caller_tenant, 3);
+        return AV_ERR_STALE_GEN;
+    }
+
+    /* Pin BEFORE loading payload/payload_len, then re-verify meta so concurrent free sees active_ops > 0 */
+    atomic_fetch_add_explicit(&vd->active_ops, 1u, memory_order_acq_rel);
+    uint64_t m2 = atomic_load_explicit(&vd->meta, memory_order_acquire);
+    if (m2 != m) {
+        atomic_fetch_sub_explicit(&vd->active_ops, 1u, memory_order_release);
+        av_fuse_record_fault(v, caller_tenant, av_vmeta_active(m2) ? 3 : 2);
+        return av_vmeta_active(m2) ? AV_ERR_STALE_GEN : AV_ERR_INVALID_ARG;
+    }
+
+    uint64_t vrights = atomic_load_explicit(&vd->rights, memory_order_acquire);
+    if ((vrights & req_rights) != req_rights) {
+        atomic_fetch_sub_explicit(&vd->active_ops, 1u, memory_order_release);
+        av_fuse_record_fault(v, caller_tenant, 2);
+        return AV_ERR_RIGHTS;
+    }
+    if ((uint64_t)off + (uint64_t)nbytes > (uint64_t)vd->payload_len || !vd->payload) {
+        atomic_fetch_sub_explicit(&vd->active_ops, 1u, memory_order_release);
+        av_fuse_record_fault(v, caller_tenant, 2);
+        return AV_ERR_OOB;
+    }
+    *out_ptr = vd->payload + off;
+    if (out_vd) *out_vd = vd;
+    return AV_OK;
+}
+
+static inline void av_voucher_unpin(AvVoucher *vd) {
+    if (vd) {
+        atomic_fetch_sub_explicit(&vd->active_ops, 1u, memory_order_release);
+    }
+}
+
+static AvStatus av_voucher_pin_checked(AvVisor *v, uint8_t caller_tenant, AvVoucherHandle handle,
+                                       uint32_t nbytes, uint64_t req_rights,
+                                       bool allow_kernel_only,
+                                       void **out_ptr, AvVoucher **out_vd) {
+    if (!v || !out_ptr) return AV_ERR_INVALID_ARG;
+    if (caller_tenant >= AV_MAX_TENANTS) return AV_ERR_INVALID_ARG;
+    uint32_t tidx = av_nospec_index(caller_tenant, AV_MAX_TENANTS);
+    if (!v->tenants[tidx].active) return AV_ERR_INVALID_ARG;
+    if (atomic_load_explicit(&v->tenants[tidx].fuse.tripped, memory_order_acquire))
+        return AV_ERR_QUARANTINED;
+    return av_voucher_pin_fast(v, caller_tenant, handle, nbytes, req_rights,
+                               allow_kernel_only, out_ptr, out_vd);
+}
+
+AV_API AvStatus av_voucher_get_ptr(AvVisor *v, uint8_t caller_tenant, AvVoucherHandle handle,
+                                   uint32_t nbytes, uint64_t req_rights, void **out_ptr) {
+    AvVoucher *vd = NULL;
+    AvStatus st = av_voucher_pin_checked(v, caller_tenant, handle, nbytes, req_rights,
+                                         false, out_ptr, &vd);
+    if (st == AV_OK) av_voucher_unpin(vd);
+    return st;
+}
+
+AV_API AvStatus av_voucher_read(AvVisor *v, uint8_t caller_tenant, AvVoucherHandle handle,
+                                void *dst, uint32_t nbytes) {
+    if (!dst && nbytes > 0) return AV_ERR_INVALID_ARG;
+    void *ptr = NULL;
+    AvVoucher *vd = NULL;
+    AvStatus st = av_voucher_pin_checked(v, caller_tenant, handle, nbytes, AV_RIGHT_READ,
+                                         false, &ptr, &vd);
+    if (st != AV_OK) return st;
+    if (nbytes > 0) memcpy(dst, ptr, nbytes);
+    av_voucher_unpin(vd);
+    return AV_OK;
+}
+
+AV_API AvStatus av_voucher_write(AvVisor *v, uint8_t caller_tenant, AvVoucherHandle handle,
+                                 const void *src, uint32_t nbytes) {
+    if (!src && nbytes > 0) return AV_ERR_INVALID_ARG;
+    void *ptr = NULL;
+    AvVoucher *vd = NULL;
+    AvStatus st = av_voucher_pin_checked(v, caller_tenant, handle, nbytes, AV_RIGHT_WRITE,
+                                         false, &ptr, &vd);
+    if (st != AV_OK) return st;
+    if (nbytes > 0) memcpy(ptr, src, nbytes);
+    av_voucher_unpin(vd);
+    return AV_OK;
+}
+
+/* =========================================================================
+ * Seal-Before-Verify Stella v5 Admission + O(1) Receipt Cache + Ed25519
+ * ========================================================================= */
+AV_API void av_stella_default_contract(StellaV5Contract *out_ct) {
+    if (!out_ct) return;
+    stella_v5_default_contract(out_ct);
+}
+
+AV_API const char *av_stella_error_name(StellaV5Error err) {
+    return stella_v5_error_name(err);
+}
+
+typedef struct {
+    const StellaV5Contract *contract;
+    StellaV5VerifyResult   *vres;
+} AvVerifyCtx;
+
+static int av_stella_verify_cb(const uint8_t *sealed_ro_bytes, uint32_t code_len,
+                               void *ctx, const char **out_reason) {
+    AvVerifyCtx *vc = (AvVerifyCtx *)ctx;
+    int32_t ok = stella_v5_verify_reentrant(sealed_ro_bytes, (size_t)code_len,
+                                            vc->contract, vc->vres, NULL, 0);
+    if (!ok) {
+        if (out_reason) *out_reason = stella_v5_error_name(vc->vres->err);
+        return (vc->vres->err != 0) ? vc->vres->err : -1;
+    }
+    return 0;
+}
+
+/* Canonical padding-free deterministic serialization of StellaV5Contract */
+static void av_hash_contract(const StellaV5Contract *ct, uint8_t out[32]) {
+    static const char DOMAIN_TAG[27] = "AUFHEBER-VISOR-V4-CONTRACT";
+    uint8_t buf[27u + V5_MAX_SLICES + V5_MAX_SLICES + (V5_MAX_SLICES * 8u) + 4u + 4u + 3u];
+    size_t pos = 0;
+    memcpy(buf + pos, DOMAIN_TAG, sizeof(DOMAIN_TAG)); pos += sizeof(DOMAIN_TAG);
+    memcpy(buf + pos, ct->slice_is_ro, V5_MAX_SLICES); pos += V5_MAX_SLICES;
+    memcpy(buf + pos, ct->slice_elem_size, V5_MAX_SLICES); pos += V5_MAX_SLICES;
+    for (size_t i = 0; i < V5_MAX_SLICES; i++) {
+        av_put_le64(buf + pos, (uint64_t)ct->slice_cap_bytes[i]);
+        pos += 8u;
+    }
+    av_put_le32(buf + pos, ct->n_slices); pos += 4u;
+    av_put_le32(buf + pos, ct->n_dicts);  pos += 4u;
+    buf[pos++] = ct->require_fuel_on_backedges;
+    buf[pos++] = ct->allow_callee_saved_prologue;
+    buf[pos++] = ct->decode_only_mode;
+    ns_sha256(buf, pos, out);
+}
+
+#define AV_RECEIPT_MSG_LEN 107u
+static void av_receipt_payload_bytes(const AvReceipt *r, uint8_t out[AV_RECEIPT_MSG_LEN]) {
+    static const char DOMAIN_TAG[26] = "AUFHEBER-VISOR-V4-RECEIPT";
+    size_t pos = 0;
+    memcpy(out + pos, DOMAIN_TAG, sizeof(DOMAIN_TAG)); pos += sizeof(DOMAIN_TAG);
+    out[pos++] = r->tenant_id;
+    memcpy(out + pos, r->code_sha256, 32);               pos += 32u;
+    memcpy(out + pos, r->contract_sha256, 32);           pos += 32u;
+    av_put_le64(out + pos, r->cfg_topology_hash);        pos += 8u;
+    av_put_le32(out + pos, (uint32_t)r->seals_verified); pos += 4u;
+    av_put_le32(out + pos, r->code_len);                 pos += 4u;
+}
+
+static uint32_t av_receipt_bucket_hash(uint8_t tenant_id, const uint8_t code_hash[32],
+                                       const uint8_t ct_hash[32]) {
+    uint64_t h = 14695981039346656037ULL ^ (uint64_t)tenant_id;
+    h *= 1099511628211ULL;
+    for (uint32_t i = 0; i < 8u; i++) {
+        h ^= (uint64_t)code_hash[i] ^ ((uint64_t)ct_hash[i] << 8);
+        h *= 1099511628211ULL;
+    }
+    return (uint32_t)(h & (uint64_t)AV_RECEIPT_BUCKET_MASK);
+}
+
+/* Caller MUST hold v->ctrl_lock */
+static void av_receipt_index_rebuild_locked(AvVisor *v) {
+    for (uint32_t b = 0; b < AV_RECEIPT_BUCKETS; b++) {
+        v->receipt_buckets[b] = -1;
+    }
+    for (uint32_t i = 0; i < v->n_receipts; i++) {
+        const AvReceipt *r = &v->receipt_cache[i];
+        if (r->valid != 1u) continue;
+        uint32_t b = av_receipt_bucket_hash(r->tenant_id, r->code_sha256, r->contract_sha256);
+        for (uint32_t p = 0; p < AV_RECEIPT_BUCKETS; p++) {
+            uint32_t slot = (b + p) & AV_RECEIPT_BUCKET_MASK;
+            if (v->receipt_buckets[slot] < 0) {
+                v->receipt_buckets[slot] = (int16_t)i;
+                break;
+            }
+        }
+    }
+}
+
+static uint8_t av_contract_is_stateful(const StellaV5Contract *ct) {
+    uint32_t ns = (ct->n_slices <= V5_MAX_SLICES) ? ct->n_slices : V5_MAX_SLICES;
+    for (uint32_t i = 0; i < ns; i++) {
+        if (!ct->slice_is_ro[i]) return 1u;
+    }
+    return (ct->n_dicts > 0u) ? 1u : 0u;
+}
+
+AV_API AvStatus av_receipt_verify(const AvVisor *v, const AvReceipt *r,
+                                  const uint8_t *code, uint32_t code_len) {
+    if (!v || !r || r->valid != 1u || !code || code_len == 0 || code_len > V5_MAX_CODE_BYTES)
+        return AV_ERR_RECEIPT_INVALID;
+    if (r->code_len != code_len) return AV_ERR_RECEIPT_INVALID;
+    if (!av_ct_eq(r->issuer_pk, v->ed25519_pk, 32)) return AV_ERR_RECEIPT_INVALID;
+    uint8_t digest[32];
+    ns_sha256(code, code_len, digest);
+    if (!av_ct_eq(digest, r->code_sha256, 32)) return AV_ERR_RECEIPT_INVALID;
+    uint8_t msg[AV_RECEIPT_MSG_LEN];
+    av_receipt_payload_bytes(r, msg);
+    if (!ns_ed25519_verify(msg, sizeof(msg), r->issuer_pk, r->signature))
+        return AV_ERR_RECEIPT_INVALID;
+    return AV_OK;
+}
+
+AV_API AvStatus av_cap_admit_build(AvVisor *v, uint8_t tenant_id, uint32_t cap_id,
+                                   uint32_t build_idx, const char *label,
+                                   const uint8_t *code, uint32_t code_len,
+                                   const StellaV5Contract *contract,
+                                   SolV5CapEnv *state_env,
+                                   StellaV5VerifyResult *out_vres,
+                                   AvReceipt *out_receipt) {
+    if (!v || !v->ctrl_lock_inited || !label || !code || code_len == 0 || !contract)
+        return AV_ERR_INVALID_ARG;
+    if (code_len > V5_MAX_CODE_BYTES) {
+        if (tenant_id < AV_MAX_TENANTS) av_fuse_record_fault(v, tenant_id, 2);
+        return AV_ERR_INVALID_ARG;
+    }
+    if (tenant_id >= AV_MAX_TENANTS) return AV_ERR_INVALID_ARG;
+    uint32_t tidx = av_nospec_index(tenant_id, AV_MAX_TENANTS);
+    if (!v->tenants[tidx].active) return AV_ERR_INVALID_ARG;
+    if (atomic_load_explicit(&v->tenants[tidx].fuse.tripped, memory_order_acquire))
+        return AV_ERR_QUARANTINED;
+    if (cap_id >= AV_MAX_CAPS || build_idx >= 2u) return AV_ERR_CAPACITY;
+    uint32_t cidx = av_nospec_index(cap_id, AV_MAX_CAPS);
+
+    if (contract->decode_only_mode != 0u) {
+        av_fuse_record_fault(v, tenant_id, 1);
+        return AV_ERR_INVALID_ARG;
+    }
+
+    /* SEC-24: Strictly validate contract bounds and runtime SolV5CapEnv backing capacity */
+    AvStatus cv_st = av_validate_contract_and_env(contract, state_env);
+    if (cv_st != AV_OK) {
+        av_fuse_record_fault(v, tenant_id, 2);
+        return cv_st;
+    }
+
+    uint8_t code_hash[32], ct_hash[32];
+    ns_sha256(code, code_len, code_hash);
+    av_hash_contract(contract, ct_hash);
+
+    /* Fast path: check tenant ownership + O(1) warm receipt cache under ctrl_lock */
+    pthread_mutex_lock(&v->ctrl_lock);
+    if (atomic_load_explicit(&v->tenants[tidx].fuse.tripped, memory_order_acquire)) {
+        pthread_mutex_unlock(&v->ctrl_lock);
+        return AV_ERR_QUARANTINED;
+    }
+    AvCapSlot *slot = &v->caps[cidx];
+    if ((atomic_load_explicit(&slot->in_use, memory_order_acquire) && slot->tenant_id != tenant_id) ||
+        (v->builds[cidx][build_idx].valid && v->builds[cidx][build_idx].tenant_id != tenant_id)) {
+        pthread_mutex_unlock(&v->ctrl_lock);
+        av_fuse_record_fault(v, tenant_id, 4);
+        return AV_ERR_TENANT_MISMATCH;
+    }
+
+    uint32_t b0 = av_receipt_bucket_hash(tenant_id, code_hash, ct_hash);
+    for (uint32_t p = 0; p < AV_RECEIPT_BUCKETS; p++) {
+        int16_t ridx = v->receipt_buckets[(b0 + p) & AV_RECEIPT_BUCKET_MASK];
+        if (ridx < 0) break;
+        const AvReceipt *cr = &v->receipt_cache[(uint32_t)ridx];
+        if (cr->valid == 1u &&
+            cr->tenant_id == tenant_id &&
+            cr->code_len == code_len &&
+            av_ct_eq(cr->code_sha256, code_hash, 32) &&
+            av_ct_eq(cr->contract_sha256, ct_hash, 32)) {
+            const AvAdmittedBuild *ab = &v->builds[cidx][build_idx];
+            if (ab->valid &&
+                ab->tenant_id == tenant_id &&
+                av_ct_eq(ab->receipt.code_sha256, code_hash, 32) &&
+                av_ct_eq(ab->receipt.contract_sha256, ct_hash, 32)) {
+                /* Keep state_env synchronized if this build is currently active */
+                if (atomic_load_explicit(&slot->in_use, memory_order_acquire) &&
+                    atomic_load_explicit(&slot->active_build_idx, memory_order_acquire) == build_idx &&
+                    slot->state_env != state_env) {
+                    av_slot_lock_exclusive(slot);
+                    slot->state_env = state_env;
+                    av_slot_unlock_exclusive(slot, false);
+                }
+                StellaV5VerifyResult vres_copy = ab->vres;
+                AvReceipt rec_copy = *cr;
+                pthread_mutex_unlock(&v->ctrl_lock);
+                atomic_fetch_add_explicit(&v->total_warm_receipt_hits, 1ULL, memory_order_relaxed);
+                if (out_vres) *out_vres = vres_copy;
+                if (out_receipt) *out_receipt = rec_copy;
+                return AV_OK_WARM_RECEIPT;
+            }
+        }
+    }
+    pthread_mutex_unlock(&v->ctrl_lock);
+
+    /* Cold Seal-Before-Verify + Stella v5 verification (run outside ctrl_lock) */
+    StellaV5VerifyResult vres;
+    memset(&vres, 0, sizeof(vres));
+    AvVerifyCtx vc = { .contract = contract, .vres = &vres };
+
+    AlkahestSealedCode sc = alkahest_seal_admit_rx(label, code, code_len,
+                                                   av_stella_verify_cb, &vc,
+                                                   v->strict_baremetal);
+    if (out_vres) *out_vres = vres;
+
+    if (!sc.admitted) {
+        int fault_kind = (vres.err == V5_ERR_SYSCALL_OR_INT) ? 1 : 2;
+        av_fuse_record_fault(v, tenant_id, fault_kind);
+        return (sc.verify_status != 0) ? AV_ERR_STELLA_REJECT : AV_ERR_SEAL_FAIL;
+    }
+
+    AvReceipt rec;
+    memset(&rec, 0, sizeof(rec));
+    rec.valid = 1u;
+    rec.tenant_id = tenant_id;
+    memcpy(rec.code_sha256, code_hash, 32);
+    memcpy(rec.contract_sha256, ct_hash, 32);
+    rec.cfg_topology_hash = vres.cfg_topology_hash;
+    rec.seals_verified = sc.seals_verified;
+    rec.code_len = code_len;
+    memcpy(rec.issuer_pk, v->ed25519_pk, 32);
+    uint8_t msg[AV_RECEIPT_MSG_LEN];
+    av_receipt_payload_bytes(&rec, msg);
+    ns_ed25519_sign(msg, sizeof(msg), v->ed25519_seed, v->ed25519_pk, rec.signature);
+
+    uint8_t stateful = av_contract_is_stateful(contract);
+    AlkahestSealedCode old_sealed;
+    bool has_old_sealed = false;
+    memset(&old_sealed, 0, sizeof(old_sealed));
+
+    /* Commit under ctrl_lock -> slot_lock_exclusive (SEC-26 & SEC-36) */
+    pthread_mutex_lock(&v->ctrl_lock);
+    if (atomic_load_explicit(&v->tenants[tidx].fuse.tripped, memory_order_acquire)) {
+        pthread_mutex_unlock(&v->ctrl_lock);
+        alkahest_seal_release(&sc);
+        return AV_ERR_QUARANTINED;
+    }
+    if ((atomic_load_explicit(&slot->in_use, memory_order_acquire) && slot->tenant_id != tenant_id) ||
+        (v->builds[cidx][build_idx].valid && v->builds[cidx][build_idx].tenant_id != tenant_id)) {
+        pthread_mutex_unlock(&v->ctrl_lock);
+        alkahest_seal_release(&sc);
+        av_fuse_record_fault(v, tenant_id, 4);
+        return AV_ERR_TENANT_MISMATCH;
+    }
+
+    av_slot_lock_exclusive(slot);
+    if (v->builds[cidx][build_idx].valid) {
+        old_sealed = v->builds[cidx][build_idx].sealed;
+        has_old_sealed = true;
+    }
+    v->builds[cidx][build_idx].valid = true;
+    v->builds[cidx][build_idx].tenant_id = tenant_id;
+    v->builds[cidx][build_idx].is_stateful = stateful;
+    v->builds[cidx][build_idx].contract = *contract;
+    v->builds[cidx][build_idx].sealed = sc;
+    v->builds[cidx][build_idx].vres = vres;
+    v->builds[cidx][build_idx].receipt = rec;
+    snprintf(v->builds[cidx][build_idx].label, sizeof(v->builds[cidx][build_idx].label), "%s", label);
+
+    uint8_t was_in_use = atomic_load_explicit(&slot->in_use, memory_order_relaxed);
+    uint32_t cur_active = atomic_load_explicit(&slot->active_build_idx, memory_order_relaxed);
+
+    /* SEC-36: Activate slot on initial admission, OR refresh entry_rx/state_env if replacing
+     * the currently active build_idx (whether 0 or 1). Never yank active_build_idx away from
+     * an active build when staging the inactive standby build! */
+    if (!was_in_use || cur_active == build_idx) {
+        uint64_t t_rights = atomic_load_explicit(&v->tenants[tidx].rights_mask, memory_order_acquire);
+        slot->cap_id = cap_id;
+        atomic_fetch_add_explicit(&slot->generation, 1u, memory_order_release);
+        atomic_store_explicit(&slot->rights_mask,
+                              (t_rights & (AV_RIGHT_EXEC | AV_RIGHT_PROMOTE)),
+                              memory_order_release);
+        atomic_store_explicit(&slot->entry_rx, sc.rx_addr, memory_order_release);
+        slot->state_env = state_env;
+        atomic_store_explicit(&slot->active_build_idx, build_idx, memory_order_release);
+        slot->tenant_id = tenant_id;
+        atomic_store_explicit(&slot->in_use, 1u, memory_order_release);
+        /* Slot requires exclusive execution if EITHER admitted build is stateful */
+        uint8_t other = 1u - (uint8_t)build_idx;
+        uint8_t any_stateful = stateful | (v->builds[cidx][other].valid ? v->builds[cidx][other].is_stateful : 0u);
+        atomic_store_explicit(&slot->is_stateful, any_stateful, memory_order_release);
+    } else if (stateful) {
+        atomic_store_explicit(&slot->is_stateful, 1u, memory_order_release);
+    }
+    av_slot_unlock_exclusive(slot, true);
+
+    /* Update ring cache + O(1) hash index + audit log under ctrl_lock */
+    v->receipt_cache[v->receipt_cursor] = rec;
+    v->receipt_cursor = (v->receipt_cursor + 1u) % AV_MAX_RECEIPTS;
+    if (v->n_receipts < AV_MAX_RECEIPTS) v->n_receipts++;
+    av_receipt_index_rebuild_locked(v);
+
+    av_audit_append_locked(v, AV_AUDIT_CAP_ADMIT, tenant_id, cap_id, code_hash);
+    pthread_mutex_unlock(&v->ctrl_lock);
+
+    /* Release replaced RX mapping only AFTER slot->entry_rx has been updated & readers drained */
+    if (has_old_sealed) {
+        alkahest_seal_release(&old_sealed);
+    }
+
+    atomic_fetch_add_explicit(&v->total_cold_admissions, 1ULL, memory_order_relaxed);
+    if (out_receipt) *out_receipt = rec;
+    return AV_OK;
+}
+
+AV_API AvStatus av_bridge_admit(AvVisor *v, uint8_t tenant_id, uint32_t bridge_id,
+                                const char *label,
+                                const uint8_t *code, uint32_t code_len,
+                                const StellaV5Contract *contract,
+                                StellaV5VerifyResult *out_vres,
+                                AvReceipt *out_receipt) {
+    if (!v || !v->ctrl_lock_inited || !label || !code || code_len == 0 || !contract)
+        return AV_ERR_INVALID_ARG;
+    if (code_len > V5_MAX_CODE_BYTES) {
+        if (tenant_id < AV_MAX_TENANTS) av_fuse_record_fault(v, tenant_id, 2);
+        return AV_ERR_INVALID_ARG;
+    }
+    if (tenant_id >= AV_MAX_TENANTS) return AV_ERR_INVALID_ARG;
+    uint32_t tidx = av_nospec_index(tenant_id, AV_MAX_TENANTS);
+    if (!v->tenants[tidx].active) return AV_ERR_INVALID_ARG;
+    if (atomic_load_explicit(&v->tenants[tidx].fuse.tripped, memory_order_acquire))
+        return AV_ERR_QUARANTINED;
+    if (bridge_id >= AV_MAX_BRIDGES) return AV_ERR_CAPACITY;
+    uint32_t bidx = av_nospec_index(bridge_id, AV_MAX_BRIDGES);
+
+    uint64_t t_rights = atomic_load_explicit(&v->tenants[tidx].rights_mask, memory_order_acquire);
+    if (!(t_rights & AV_RIGHT_PROMOTE)) {
+        av_fuse_record_fault(v, tenant_id, 2);
+        return AV_ERR_RIGHTS;
+    }
+    if (contract->decode_only_mode != 0u) {
+        av_fuse_record_fault(v, tenant_id, 1);
+        return AV_ERR_INVALID_ARG;
+    }
+    AvStatus cv_st = av_validate_contract_only(contract);
+    if (cv_st != AV_OK) {
+        av_fuse_record_fault(v, tenant_id, 2);
+        return cv_st;
+    }
+
+    pthread_mutex_lock(&v->ctrl_lock);
+    bool owner_mismatch = (v->bridges[bidx].valid && v->bridges[bidx].tenant_id != tenant_id);
+    pthread_mutex_unlock(&v->ctrl_lock);
+    if (owner_mismatch) {
+        av_fuse_record_fault(v, tenant_id, 4);
+        return AV_ERR_TENANT_MISMATCH;
+    }
+
+    StellaV5VerifyResult vres;
+    memset(&vres, 0, sizeof(vres));
+    AvVerifyCtx vc = { .contract = contract, .vres = &vres };
+
+    AlkahestSealedCode sc = alkahest_seal_admit_rx(label, code, code_len,
+                                                   av_stella_verify_cb, &vc,
+                                                   v->strict_baremetal);
+    if (out_vres) *out_vres = vres;
+    if (!sc.admitted) {
+        int fault_kind = (vres.err == V5_ERR_SYSCALL_OR_INT) ? 1 : 2;
+        av_fuse_record_fault(v, tenant_id, fault_kind);
+        return (sc.verify_status != 0) ? AV_ERR_STELLA_REJECT : AV_ERR_SEAL_FAIL;
+    }
+
+    uint8_t code_hash[32], ct_hash[32];
+    ns_sha256(code, code_len, code_hash);
+    av_hash_contract(contract, ct_hash);
+
+    AvReceipt rec;
+    memset(&rec, 0, sizeof(rec));
+    rec.valid = 1u;
+    rec.tenant_id = tenant_id;
+    memcpy(rec.code_sha256, code_hash, 32);
+    memcpy(rec.contract_sha256, ct_hash, 32);
+    rec.cfg_topology_hash = vres.cfg_topology_hash;
+    rec.seals_verified = sc.seals_verified;
+    rec.code_len = code_len;
+    memcpy(rec.issuer_pk, v->ed25519_pk, 32);
+    uint8_t msg[AV_RECEIPT_MSG_LEN];
+    av_receipt_payload_bytes(&rec, msg);
+    ns_ed25519_sign(msg, sizeof(msg), v->ed25519_seed, v->ed25519_pk, rec.signature);
+
+    AlkahestSealedCode old_sealed;
+    bool has_old = false;
+    memset(&old_sealed, 0, sizeof(old_sealed));
+
+    pthread_mutex_lock(&v->ctrl_lock);
+    if (atomic_load_explicit(&v->tenants[tidx].fuse.tripped, memory_order_acquire)) {
+        pthread_mutex_unlock(&v->ctrl_lock);
+        alkahest_seal_release(&sc);
+        return AV_ERR_QUARANTINED;
+    }
+    if (v->bridges[bidx].valid && v->bridges[bidx].tenant_id != tenant_id) {
+        pthread_mutex_unlock(&v->ctrl_lock);
+        alkahest_seal_release(&sc);
+        av_fuse_record_fault(v, tenant_id, 4);
+        return AV_ERR_TENANT_MISMATCH;
+    }
+    if (v->bridges[bidx].valid) {
+        old_sealed = v->bridges[bidx].sealed;
+        has_old = true;
+    }
+    v->bridges[bidx].valid = true;
+    v->bridges[bidx].tenant_id = tenant_id;
+    v->bridges[bidx].sealed = sc;
+    v->bridges[bidx].vres = vres;
+    v->bridges[bidx].receipt = rec;
+    snprintf(v->bridges[bidx].label, sizeof(v->bridges[bidx].label), "%s", label);
+
+    av_audit_append_locked(v, AV_AUDIT_BRIDGE_ADMIT, tenant_id, bridge_id, code_hash);
+    pthread_mutex_unlock(&v->ctrl_lock);
+
+    if (has_old) alkahest_seal_release(&old_sealed);
+    if (out_receipt) *out_receipt = rec;
+    return AV_OK;
+}
+
+/* =========================================================================
+ * DAD Clickless Unimodular Live Service Swap (SEC-26 Synchronized)
+ * ========================================================================= */
+AV_API AvStatus av_cap_live_swap_dad(AvVisor *v, uint8_t caller_tenant, uint32_t cap_id,
+                                     uint32_t target_build_idx,
+                                     uint32_t bridge_id,
+                                     uint32_t swap_flags,
+                                     uint64_t *out_swap_ns) {
+    if (!v || !v->ctrl_lock_inited || caller_tenant >= AV_MAX_TENANTS) return AV_ERR_INVALID_ARG;
+    uint32_t tidx = av_nospec_index(caller_tenant, AV_MAX_TENANTS);
+    if (!v->tenants[tidx].active) return AV_ERR_INVALID_ARG;
+    if (cap_id >= AV_MAX_CAPS || target_build_idx >= 2u) return AV_ERR_INVALID_ARG;
+
+    uint32_t cidx = av_nospec_index(cap_id, AV_MAX_CAPS);
+    int fault_kind = 0;
+    AvStatus err_st = AV_OK;
+    uint64_t dt_ns = 0ULL;
+
+    /* Acquire ctrl_lock -> slot_lock_exclusive so bridge, target build, and quarantine cannot race */
+    pthread_mutex_lock(&v->ctrl_lock);
+    if (atomic_load_explicit(&v->tenants[tidx].fuse.tripped, memory_order_acquire)) {
+        pthread_mutex_unlock(&v->ctrl_lock);
+        return AV_ERR_QUARANTINED;
+    }
+
+    AvCapSlot *slot = &v->caps[cidx];
+    if (!atomic_load_explicit(&slot->in_use, memory_order_acquire)) {
+        pthread_mutex_unlock(&v->ctrl_lock);
+        return AV_ERR_INVALID_ARG;
+    }
+    if (slot->tenant_id != caller_tenant) {
+        pthread_mutex_unlock(&v->ctrl_lock);
+        av_fuse_record_fault(v, caller_tenant, 4);
+        return AV_ERR_TENANT_MISMATCH;
+    }
+
+    uint64_t t_rights = atomic_load_explicit(&v->tenants[tidx].rights_mask, memory_order_acquire);
+    uint64_t s_rights = atomic_load_explicit(&slot->rights_mask, memory_order_acquire);
+    if (!(t_rights & AV_RIGHT_PROMOTE) || !(s_rights & AV_RIGHT_PROMOTE)) {
+        pthread_mutex_unlock(&v->ctrl_lock);
+        av_fuse_record_fault(v, caller_tenant, 2);
+        return AV_ERR_RIGHTS;
+    }
+    if (!v->builds[cidx][target_build_idx].valid ||
+        v->builds[cidx][target_build_idx].tenant_id != caller_tenant) {
+        pthread_mutex_unlock(&v->ctrl_lock);
+        return AV_ERR_INVALID_ARG;
+    }
+
+    AvStellaKernelFn tau_fn = NULL;
+    if (bridge_id != AV_BRIDGE_NONE) {
+        if (bridge_id >= AV_MAX_BRIDGES) {
+            pthread_mutex_unlock(&v->ctrl_lock);
+            return AV_ERR_INVALID_ARG;
+        }
+        uint32_t bidx = av_nospec_index(bridge_id, AV_MAX_BRIDGES);
+        if (!v->bridges[bidx].valid) {
+            pthread_mutex_unlock(&v->ctrl_lock);
+            return AV_ERR_INVALID_ARG;
+        }
+        const AvAdmittedBridge *br = &v->bridges[bidx];
+        if (br->tenant_id != caller_tenant) {
+            pthread_mutex_unlock(&v->ctrl_lock);
+            av_fuse_record_fault(v, caller_tenant, 4);
+            return AV_ERR_TENANT_MISMATCH;
+        }
+        if (!br->sealed.admitted || !br->sealed.rx_addr) {
+            pthread_mutex_unlock(&v->ctrl_lock);
+            return AV_ERR_SEAL_FAIL;
+        }
+        tau_fn = (AvStellaKernelFn)br->sealed.rx_addr;
+    }
+
+    uint64_t t0 = av_now_ns();
+    av_slot_lock_exclusive(slot);
+
+    uint32_t cur_build = atomic_load_explicit(&slot->active_build_idx, memory_order_relaxed);
+    if (tau_fn == NULL && target_build_idx != cur_build &&
+        !(swap_flags & AV_SWAP_FLAG_ALLOW_UNBRIDGED)) {
+        err_st = AV_ERR_BRIDGE_REQUIRED;
+        fault_kind = 2;
+        av_slot_unlock_exclusive(slot, false);
+        pthread_mutex_unlock(&v->ctrl_lock);
+        av_fuse_record_fault(v, caller_tenant, fault_kind);
+        return err_st;
+    }
+
+    /* Validate target contract against slot->state_env before running bridge or activating target */
+    AvStatus env_ok = av_validate_contract_and_env(&v->builds[cidx][target_build_idx].contract,
+                                                   slot->state_env);
+    if (env_ok != AV_OK) {
+        av_slot_unlock_exclusive(slot, false);
+        pthread_mutex_unlock(&v->ctrl_lock);
+        av_fuse_record_fault(v, caller_tenant, 2);
+        return env_ok;
+    }
+
+    if (tau_fn != NULL && slot->state_env != NULL) {
+        (void)tau_fn(slot->state_env, 1024);
+    }
+
+    atomic_store_explicit(&slot->entry_rx,
+                          v->builds[cidx][target_build_idx].sealed.rx_addr,
+                          memory_order_release);
+    atomic_store_explicit(&slot->active_build_idx, target_build_idx, memory_order_release);
+    atomic_fetch_add_explicit(&slot->generation, 1u, memory_order_release);
+    uint64_t cur_swaps = atomic_load_explicit(&slot->swaps, memory_order_relaxed);
+    atomic_store_explicit(&slot->swaps, cur_swaps + 1ULL, memory_order_relaxed);
+
+    av_slot_unlock_exclusive(slot, true);
+    uint64_t t1 = av_now_ns();
+    dt_ns = t1 - t0;
+
+    /* SEC-27: Log into bounded SHA-256 chain up to AV_AUDIT_LOG_CAP; explicitly track overflow */
+    av_audit_append_locked(v, AV_AUDIT_DAD_SWAP, caller_tenant, cap_id,
+                           v->builds[cidx][target_build_idx].receipt.code_sha256);
+    pthread_mutex_unlock(&v->ctrl_lock);
+
+    if (out_swap_ns) *out_swap_ns = dt_ns;
+    return AV_OK;
+}
+
+/* =========================================================================
+ * Zero-Copy Visor-Private Pipe & Capability VFS
+ * ========================================================================= */
+AV_API AvStatus av_pipe_create(AvVisor *v, uint8_t tenant_id, const char *label,
+                               uint32_t *out_pipe_id) {
+    if (!v || !v->ctrl_lock_inited || !label || !out_pipe_id) return AV_ERR_INVALID_ARG;
+    if (tenant_id >= AV_MAX_TENANTS) return AV_ERR_INVALID_ARG;
+    uint32_t tidx = av_nospec_index(tenant_id, AV_MAX_TENANTS);
+    if (!v->tenants[tidx].active) return AV_ERR_INVALID_ARG;
+    if (atomic_load_explicit(&v->tenants[tidx].fuse.tripped, memory_order_acquire))
+        return AV_ERR_QUARANTINED;
+
+    AvVoucherHandle ring_vh = 0;
+    AvStatus st = av_voucher_alloc_internal(
+        v, tenant_id, label, AV_PIPE_CAPACITY,
+        AV_RIGHT_READ | AV_RIGHT_WRITE | AV_RIGHT_PIPE, true, &ring_vh);
+    if (st != AV_OK) return st;
+
+    void *rptr = NULL;
+    AvVoucher *rvd = NULL;
+    st = av_voucher_pin_fast(v, tenant_id, ring_vh, AV_PIPE_CAPACITY,
+                             AV_RIGHT_READ | AV_RIGHT_WRITE | AV_RIGHT_PIPE, true, &rptr, &rvd);
+    if (st != AV_OK) return st;
+    av_voucher_unpin(rvd);
+
+    pthread_mutex_lock(&v->ctrl_lock);
+    for (uint32_t i = 0; i < AV_MAX_PIPES; i++) {
+        if (!v->pipes[i].active) {
+            AvPipeMeta *pm = &v->pipes[i];
+            atomic_store_explicit(&pm->head, 0ULL, memory_order_relaxed);
+            atomic_store_explicit(&pm->tail, 0ULL, memory_order_relaxed);
+            atomic_store_explicit(&pm->prod_lock, 0u, memory_order_relaxed);
+            atomic_store_explicit(&pm->cons_lock, 0u, memory_order_relaxed);
+            pm->tenant_id = tenant_id;
+            pm->generation++;
+            if (pm->generation == 0) pm->generation = 1u;
+            pm->ring_voucher = ring_vh;
+            pm->ring_ptr = (uint8_t *)rptr;
+            snprintf(pm->label, sizeof(pm->label), "%s", label);
+            pm->active = true;
+            *out_pipe_id = i;
+            pthread_mutex_unlock(&v->ctrl_lock);
+            return AV_OK;
+        }
+    }
+    pthread_mutex_unlock(&v->ctrl_lock);
+    return AV_ERR_CAPACITY;
+}
+
+AV_API AvStatus av_vfs_create_file(AvVisor *v, uint8_t tenant_id, const char *path,
+                                   const void *initial_data, uint32_t len, uint32_t *out_fd) {
+    if (!v || !v->ctrl_lock_inited || !path || !out_fd || len > AV_VFS_FILE_CAP)
+        return AV_ERR_INVALID_ARG;
+    /* SEC-29: Reject NULL initial_data when len > 0 */
+    if (!initial_data && len > 0u) return AV_ERR_INVALID_ARG;
+    size_t plen = strlen(path);
+    if (plen == 0 || plen >= AV_VFS_PATH_MAX) return AV_ERR_INVALID_ARG;
+    if (tenant_id >= AV_MAX_TENANTS) return AV_ERR_INVALID_ARG;
+    uint32_t tidx = av_nospec_index(tenant_id, AV_MAX_TENANTS);
+    if (!v->tenants[tidx].active) return AV_ERR_INVALID_ARG;
+    if (atomic_load_explicit(&v->tenants[tidx].fuse.tripped, memory_order_acquire))
+        return AV_ERR_QUARANTINED;
+
+    uint64_t ph = av_fnv1a_64(path, plen);
+
+    /* SEC-29: Reject duplicate paths within same tenant BEFORE allocating backing voucher */
+    pthread_mutex_lock(&v->ctrl_lock);
+    for (uint32_t i = 0; i < AV_MAX_VFS_FILES; i++) {
+        const AvVfsFile *vf = &v->vfs[i];
+        if (vf->active && vf->tenant_id == tenant_id &&
+            vf->path_len == (uint16_t)plen && vf->path_hash == ph &&
+            memcmp(vf->path, path, plen) == 0) {
+            pthread_mutex_unlock(&v->ctrl_lock);
+            return AV_ERR_ALREADY_EXISTS;
+        }
+    }
+    pthread_mutex_unlock(&v->ctrl_lock);
+
+    AvVoucherHandle vh = 0;
+    AvStatus st = av_voucher_alloc_internal(
+        v, tenant_id, path, AV_VFS_FILE_CAP,
+        AV_RIGHT_READ | AV_RIGHT_WRITE | AV_RIGHT_VFS, true, &vh);
+    if (st != AV_OK) return st;
+
+    void *dst = NULL;
+    AvVoucher *bvd = NULL;
+    st = av_voucher_pin_fast(v, tenant_id, vh, AV_VFS_FILE_CAP,
+                             AV_RIGHT_READ | AV_RIGHT_WRITE | AV_RIGHT_VFS, true, &dst, &bvd);
+    if (st != AV_OK) return st;
+    if (initial_data && len > 0) {
+        memcpy(dst, initial_data, len);
+    }
+    av_voucher_unpin(bvd);
+
+    pthread_mutex_lock(&v->ctrl_lock);
+    /* Re-check duplicate path under ctrl_lock against concurrent create */
+    for (uint32_t i = 0; i < AV_MAX_VFS_FILES; i++) {
+        const AvVfsFile *vf = &v->vfs[i];
+        if (vf->active && vf->tenant_id == tenant_id &&
+            vf->path_len == (uint16_t)plen && vf->path_hash == ph &&
+            memcmp(vf->path, path, plen) == 0) {
+            pthread_mutex_unlock(&v->ctrl_lock);
+            return AV_ERR_ALREADY_EXISTS;
+        }
+    }
+    for (uint32_t i = 0; i < AV_MAX_VFS_FILES; i++) {
+        if (!v->vfs[i].active) {
+            v->vfs[i].tenant_id = tenant_id;
+            v->vfs[i].path_len = (uint16_t)plen;
+            v->vfs[i].path_hash = ph;
+            snprintf(v->vfs[i].path, sizeof(v->vfs[i].path), "%s", path);
+            v->vfs[i].backing_voucher = vh;
+            v->vfs[i].backing_ptr = (uint8_t *)dst;
+            atomic_store_explicit(&v->vfs[i].size_bytes, len, memory_order_release);
+            atomic_store_explicit(&v->vfs[i].io_lock, 0u, memory_order_release);
+            atomic_store_explicit(&v->vfs[i].mtime_ns, av_now_ns(), memory_order_release);
+            v->vfs[i].active = true;
+            *out_fd = i;
+            pthread_mutex_unlock(&v->ctrl_lock);
+            return AV_OK;
+        }
+    }
+    pthread_mutex_unlock(&v->ctrl_lock);
+    return AV_ERR_CAPACITY;
+}
+
+/* =========================================================================
+ * Internal Fast-Path Zero-Trap Syscall Core (Shared by Single & Batch Ring)
+ * ========================================================================= */
+static inline AvStatus av_syscall_exec_one(AvVisor *v, AvTenant *t, uint8_t caller_tenant,
+                                           uint64_t t_rights, AvSyscallNum sysno,
+                                           uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3,
+                                           int64_t *out_ret) {
+    switch (sysno) {
+        case AV_SYS_GETPID:
+            *out_ret = (int64_t)t->virtual_pid;
+            return AV_OK;
+
+        case AV_SYS_CLOCK_FAST: {
+            if (!(t_rights & AV_RIGHT_CLOCK)) return AV_ERR_RIGHTS;
+            *out_ret = (int64_t)av_now_ns();
+            return AV_OK;
+        }
+
+        case AV_SYS_PIPE_WRITE: {
+            if (!(t_rights & AV_RIGHT_PIPE)) return AV_ERR_RIGHTS;
+            if (a0 >= AV_MAX_PIPES || a2 > AV_PIPE_CAPACITY) return AV_ERR_INVALID_ARG;
+            uint32_t pidx = av_nospec_index((uint32_t)a0, AV_MAX_PIPES);
+            AvVoucherHandle src_vh = (AvVoucherHandle)a1;
+            uint32_t nbytes = (uint32_t)a2;
+            AvPipeMeta *pm = &v->pipes[pidx];
+            if (!pm->active) return AV_ERR_INVALID_ARG;
+            if (pm->tenant_id != caller_tenant) {
+                av_fuse_record_fault(v, caller_tenant, 4);
+                return AV_ERR_TENANT_MISMATCH;
+            }
+            void *src_ptr = NULL;
+            AvVoucher *src_vd = NULL;
+            AvStatus st = av_voucher_pin_fast(v, caller_tenant, src_vh, nbytes,
+                                              AV_RIGHT_READ, false, &src_ptr, &src_vd);
+            if (st != AV_OK) return st;
+
+            /* Validate backing kernel-only voucher generation in O(1) */
+            uint8_t rvid = av_handle_vid(pm->ring_voucher);
+            uint64_t rm = atomic_load_explicit(&v->vouchers[av_nospec_index(rvid, AV_MAX_VOUCHERS)].meta,
+                                               memory_order_acquire);
+            if (!av_vmeta_active(rm) || av_vmeta_gen(rm) != av_handle_gen(pm->ring_voucher) || !pm->ring_ptr) {
+                av_voucher_unpin(src_vd);
+                return AV_ERR_STALE_GEN;
+            }
+
+            /* SEC-30: Producer lock makes same-tenant multi-thread writes race-free */
+            av_spin_lock(&pm->prod_lock);
+            uint64_t head = atomic_load_explicit(&pm->head, memory_order_relaxed);
+            uint64_t tail = atomic_load_explicit(&pm->tail, memory_order_acquire);
+            uint64_t used = head - tail;
+            if (used > AV_PIPE_CAPACITY || (uint64_t)nbytes > (AV_PIPE_CAPACITY - used)) {
+                av_spin_unlock(&pm->prod_lock);
+                av_voucher_unpin(src_vd);
+                return AV_ERR_PIPE_FULL;
+            }
+
+            uint8_t *ring = pm->ring_ptr;
+            const uint8_t *src = (const uint8_t *)src_ptr;
+            uint32_t idx = (uint32_t)(head & (uint64_t)AV_PIPE_MASK);
+            uint32_t first = AV_PIPE_CAPACITY - idx;
+            if (nbytes > 0) {
+                if (first >= nbytes) {
+                    memcpy(ring + idx, src, nbytes);
+                } else {
+                    memcpy(ring + idx, src, first);
+                    memcpy(ring, src + first, nbytes - first);
+                }
+            }
+            atomic_store_explicit(&pm->head, head + (uint64_t)nbytes, memory_order_release);
+            av_spin_unlock(&pm->prod_lock);
+            av_voucher_unpin(src_vd);
+            *out_ret = (int64_t)nbytes;
+            return AV_OK;
+        }
+
+        case AV_SYS_PIPE_READ: {
+            if (!(t_rights & AV_RIGHT_PIPE)) return AV_ERR_RIGHTS;
+            if (a0 >= AV_MAX_PIPES || a2 > AV_PIPE_CAPACITY) return AV_ERR_INVALID_ARG;
+            uint32_t pidx = av_nospec_index((uint32_t)a0, AV_MAX_PIPES);
+            AvVoucherHandle dst_vh = (AvVoucherHandle)a1;
+            uint32_t nbytes = (uint32_t)a2;
+            AvPipeMeta *pm = &v->pipes[pidx];
+            if (!pm->active) return AV_ERR_INVALID_ARG;
+            if (pm->tenant_id != caller_tenant) {
+                av_fuse_record_fault(v, caller_tenant, 4);
+                return AV_ERR_TENANT_MISMATCH;
+            }
+            void *dst_ptr = NULL;
+            AvVoucher *dst_vd = NULL;
+            AvStatus st = av_voucher_pin_fast(v, caller_tenant, dst_vh, nbytes,
+                                              AV_RIGHT_WRITE, false, &dst_ptr, &dst_vd);
+            if (st != AV_OK) return st;
+
+            uint8_t rvid = av_handle_vid(pm->ring_voucher);
+            uint64_t rm = atomic_load_explicit(&v->vouchers[av_nospec_index(rvid, AV_MAX_VOUCHERS)].meta,
+                                               memory_order_acquire);
+            if (!av_vmeta_active(rm) || av_vmeta_gen(rm) != av_handle_gen(pm->ring_voucher) || !pm->ring_ptr) {
+                av_voucher_unpin(dst_vd);
+                return AV_ERR_STALE_GEN;
+            }
+
+            /* SEC-30: Consumer lock makes same-tenant multi-thread reads race-free */
+            av_spin_lock(&pm->cons_lock);
+            uint64_t tail = atomic_load_explicit(&pm->tail, memory_order_relaxed);
+            uint64_t head = atomic_load_explicit(&pm->head, memory_order_acquire);
+            uint64_t avail = head - tail;
+            if (avail < (uint64_t)nbytes) {
+                av_spin_unlock(&pm->cons_lock);
+                av_voucher_unpin(dst_vd);
+                return AV_ERR_PIPE_EMPTY;
+            }
+
+            const uint8_t *ring = pm->ring_ptr;
+            uint8_t *dst = (uint8_t *)dst_ptr;
+            uint32_t idx = (uint32_t)(tail & (uint64_t)AV_PIPE_MASK);
+            uint32_t first = AV_PIPE_CAPACITY - idx;
+            if (nbytes > 0) {
+                if (first >= nbytes) {
+                    memcpy(dst, ring + idx, nbytes);
+                } else {
+                    memcpy(dst, ring + idx, first);
+                    memcpy(dst + first, ring, nbytes - first);
+                }
+            }
+            atomic_store_explicit(&pm->tail, tail + (uint64_t)nbytes, memory_order_release);
+            av_spin_unlock(&pm->cons_lock);
+            av_voucher_unpin(dst_vd);
+            *out_ret = (int64_t)nbytes;
+            return AV_OK;
+        }
+
+        case AV_SYS_VFS_OPEN: {
+            if (!(t_rights & AV_RIGHT_VFS)) return AV_ERR_RIGHTS;
+            AvVoucherHandle path_vh = (AvVoucherHandle)a0;
+            if (a1 == 0 || a1 >= AV_VFS_PATH_MAX) return AV_ERR_INVALID_ARG;
+            uint32_t path_len = (uint32_t)a1;
+            void *path_ptr = NULL;
+            AvVoucher *path_vd = NULL;
+            AvStatus st = av_voucher_pin_fast(v, caller_tenant, path_vh, path_len,
+                                              AV_RIGHT_READ, false, &path_ptr, &path_vd);
+            if (st != AV_OK) return st;
+
+            uint64_t ph = av_fnv1a_64(path_ptr, path_len);
+            for (uint32_t i = 0; i < AV_MAX_VFS_FILES; i++) {
+                const AvVfsFile *vf = &v->vfs[i];
+                if (vf->active && vf->tenant_id == caller_tenant &&
+                    vf->path_len == path_len && vf->path_hash == ph &&
+                    memcmp(vf->path, path_ptr, path_len) == 0) {
+                    av_voucher_unpin(path_vd);
+                    *out_ret = (int64_t)i;
+                    return AV_OK;
+                }
+            }
+            av_voucher_unpin(path_vd);
+            return AV_ERR_VFS_NOT_FOUND;
+        }
+
+        case AV_SYS_VFS_READ: {
+            if (!(t_rights & AV_RIGHT_VFS)) return AV_ERR_RIGHTS;
+            if (a0 >= AV_MAX_VFS_FILES || a2 > AV_VFS_FILE_CAP || a3 > AV_VFS_FILE_CAP)
+                return AV_ERR_INVALID_ARG;
+            uint32_t fd = av_nospec_index((uint32_t)a0, AV_MAX_VFS_FILES);
+            AvVoucherHandle dst_vh = (AvVoucherHandle)a1;
+            uint32_t nbytes = (uint32_t)a2;
+            uint32_t off = (uint32_t)a3;
+            AvVfsFile *vf = &v->vfs[fd];
+            if (!vf->active) return AV_ERR_VFS_NOT_FOUND;
+            if (vf->tenant_id != caller_tenant) {
+                av_fuse_record_fault(v, caller_tenant, 4);
+                return AV_ERR_TENANT_MISMATCH;
+            }
+
+            /* SEC-29: Validate dst_vh BEFORE EOF early return so invalid/cross-tenant handles fail closed */
+            uint32_t cur_size = atomic_load_explicit(&vf->size_bytes, memory_order_acquire);
+            uint32_t to_read = (off >= cur_size) ? 0u : (cur_size - off);
+            if (to_read > nbytes) to_read = nbytes;
+
+            void *dst_ptr = NULL;
+            AvVoucher *dst_vd = NULL;
+            AvStatus st = av_voucher_pin_fast(v, caller_tenant, dst_vh, to_read,
+                                              AV_RIGHT_WRITE, false, &dst_ptr, &dst_vd);
+            if (st != AV_OK) return st;
+
+            uint8_t bvid = av_handle_vid(vf->backing_voucher);
+            uint64_t bm = atomic_load_explicit(&v->vouchers[av_nospec_index(bvid, AV_MAX_VOUCHERS)].meta,
+                                               memory_order_acquire);
+            if (!av_vmeta_active(bm) || av_vmeta_gen(bm) != av_handle_gen(vf->backing_voucher) || !vf->backing_ptr) {
+                av_voucher_unpin(dst_vd);
+                return AV_ERR_STALE_GEN;
+            }
+
+            if (to_read > 0) {
+                av_spin_lock(&vf->io_lock);
+                uint32_t sz_locked = atomic_load_explicit(&vf->size_bytes, memory_order_acquire);
+                uint32_t actual = (off >= sz_locked) ? 0u : (sz_locked - off);
+                if (actual > to_read) actual = to_read;
+                if (actual > 0) memcpy(dst_ptr, vf->backing_ptr + off, actual);
+                av_spin_unlock(&vf->io_lock);
+                to_read = actual;
+            }
+            av_voucher_unpin(dst_vd);
+            *out_ret = (int64_t)to_read;
+            return AV_OK;
+        }
+
+        case AV_SYS_VFS_PREAD_PATH: {
+            if (!(t_rights & AV_RIGHT_VFS)) return AV_ERR_RIGHTS;
+            AvVoucherHandle path_vh = (AvVoucherHandle)a0;
+            if (a1 == 0 || a1 >= AV_VFS_PATH_MAX || a3 > AV_VFS_FILE_CAP) return AV_ERR_INVALID_ARG;
+            uint32_t path_len = (uint32_t)a1;
+            AvVoucherHandle dst_vh = (AvVoucherHandle)a2;
+            uint32_t nbytes = (uint32_t)a3;
+
+            void *path_ptr = NULL;
+            AvVoucher *path_vd = NULL;
+            AvStatus st = av_voucher_pin_fast(v, caller_tenant, path_vh, path_len,
+                                              AV_RIGHT_READ, false, &path_ptr, &path_vd);
+            if (st != AV_OK) return st;
+
+            uint64_t ph = av_fnv1a_64(path_ptr, path_len);
+            AvVfsFile *vf = NULL;
+            for (uint32_t i = 0; i < AV_MAX_VFS_FILES; i++) {
+                AvVfsFile *cand = &v->vfs[i];
+                if (cand->active && cand->tenant_id == caller_tenant &&
+                    cand->path_len == path_len && cand->path_hash == ph &&
+                    memcmp(cand->path, path_ptr, path_len) == 0) {
+                    vf = cand;
+                    break;
+                }
+            }
+            av_voucher_unpin(path_vd);
+            if (!vf) return AV_ERR_VFS_NOT_FOUND;
+
+            uint32_t cur_size = atomic_load_explicit(&vf->size_bytes, memory_order_acquire);
+            uint32_t to_read = (cur_size < nbytes) ? cur_size : nbytes;
+            void *dst_ptr = NULL;
+            AvVoucher *dst_vd = NULL;
+            st = av_voucher_pin_fast(v, caller_tenant, dst_vh, to_read,
+                                     AV_RIGHT_WRITE, false, &dst_ptr, &dst_vd);
+            if (st != AV_OK) return st;
+
+            uint8_t bvid = av_handle_vid(vf->backing_voucher);
+            uint64_t bm = atomic_load_explicit(&v->vouchers[av_nospec_index(bvid, AV_MAX_VOUCHERS)].meta,
+                                               memory_order_acquire);
+            if (!av_vmeta_active(bm) || av_vmeta_gen(bm) != av_handle_gen(vf->backing_voucher) || !vf->backing_ptr) {
+                av_voucher_unpin(dst_vd);
+                return AV_ERR_STALE_GEN;
+            }
+
+            if (to_read > 0) {
+                av_spin_lock(&vf->io_lock);
+                uint32_t sz_locked = atomic_load_explicit(&vf->size_bytes, memory_order_acquire);
+                uint32_t actual = (sz_locked < to_read) ? sz_locked : to_read;
+                if (actual > 0) memcpy(dst_ptr, vf->backing_ptr, actual);
+                av_spin_unlock(&vf->io_lock);
+                to_read = actual;
+            }
+            av_voucher_unpin(dst_vd);
+            *out_ret = (int64_t)to_read;
+            return AV_OK;
+        }
+
+        case AV_SYS_VFS_WRITE: {
+            if (!(t_rights & AV_RIGHT_VFS) || !(t_rights & AV_RIGHT_WRITE))
+                return AV_ERR_RIGHTS;
+            if (a0 >= AV_MAX_VFS_FILES || a2 > AV_VFS_FILE_CAP || a3 > AV_VFS_FILE_CAP)
+                return AV_ERR_INVALID_ARG;
+            uint32_t fd = av_nospec_index((uint32_t)a0, AV_MAX_VFS_FILES);
+            AvVoucherHandle src_vh = (AvVoucherHandle)a1;
+            uint32_t nbytes = (uint32_t)a2;
+            uint32_t off = (uint32_t)a3;
+            AvVfsFile *vf = &v->vfs[fd];
+            if (!vf->active) return AV_ERR_VFS_NOT_FOUND;
+            if (vf->tenant_id != caller_tenant) {
+                av_fuse_record_fault(v, caller_tenant, 4);
+                return AV_ERR_TENANT_MISMATCH;
+            }
+            if (nbytes > AV_VFS_FILE_CAP - off) {
+                av_fuse_record_fault(v, caller_tenant, 2);
+                return AV_ERR_OOB;
+            }
+
+            void *src_ptr = NULL;
+            AvVoucher *src_vd = NULL;
+            AvStatus st = av_voucher_pin_fast(v, caller_tenant, src_vh, nbytes,
+                                              AV_RIGHT_READ, false, &src_ptr, &src_vd);
+            if (st != AV_OK) return st;
+
+            AvVoucherHandle vh_off = 0;
+            if (!av_handle_add_offset(vf->backing_voucher, off, &vh_off)) {
+                av_voucher_unpin(src_vd);
+                return AV_ERR_OVERFLOW;
+            }
+
+            void *dst_ptr = NULL;
+            AvVoucher *dst_vd = NULL;
+            st = av_voucher_pin_fast(v, caller_tenant, vh_off, nbytes,
+                                     AV_RIGHT_WRITE | AV_RIGHT_VFS, true, &dst_ptr, &dst_vd);
+            if (st != AV_OK) {
+                av_voucher_unpin(src_vd);
+                return st;
+            }
+            av_spin_lock(&vf->io_lock);
+            if (nbytes > 0) memcpy(dst_ptr, src_ptr, nbytes);
+            uint32_t prev_sz = atomic_load_explicit(&vf->size_bytes, memory_order_relaxed);
+            if (off + nbytes > prev_sz) {
+                atomic_store_explicit(&vf->size_bytes, off + nbytes, memory_order_release);
+            }
+            atomic_store_explicit(&vf->mtime_ns, av_now_ns(), memory_order_release);
+            av_spin_unlock(&vf->io_lock);
+
+            av_voucher_unpin(dst_vd);
+            av_voucher_unpin(src_vd);
+            *out_ret = (int64_t)nbytes;
+            return AV_OK;
+        }
+
+        case AV_SYS_VFS_STAT: {
+            if (!(t_rights & AV_RIGHT_VFS)) return AV_ERR_RIGHTS;
+            if (a0 >= AV_MAX_VFS_FILES) return AV_ERR_INVALID_ARG;
+            uint32_t fd = av_nospec_index((uint32_t)a0, AV_MAX_VFS_FILES);
+            if (!v->vfs[fd].active) return AV_ERR_VFS_NOT_FOUND;
+            if (v->vfs[fd].tenant_id != caller_tenant) {
+                av_fuse_record_fault(v, caller_tenant, 4);
+                return AV_ERR_TENANT_MISMATCH;
+            }
+            *out_ret = (int64_t)atomic_load_explicit(&v->vfs[fd].size_bytes, memory_order_acquire);
+            return AV_OK;
+        }
+
+        case AV_SYS_EXEC_CAP:
+        case AV_SYS_EXEC_CAP_BATCH: {
+            if (!(t_rights & AV_RIGHT_EXEC)) return AV_ERR_RIGHTS;
+            if (a0 >= AV_MAX_CAPS) return AV_ERR_INVALID_ARG;
+            uint32_t cidx = av_nospec_index((uint32_t)a0, AV_MAX_CAPS);
+
+            /* SEC-28: Check 64-bit a2 BEFORE narrowing to uint32_t AND enforce cumulative fuel cap */
+            if (sysno == AV_SYS_EXEC_CAP_BATCH && (a2 == 0ULL || a2 > 4096ULL)) {
+                av_fuse_record_fault(v, caller_tenant, 5);
+                return AV_ERR_INVALID_ARG;
+            }
+            int64_t fuel = (int64_t)a1;
+            uint32_t iters = (sysno == AV_SYS_EXEC_CAP_BATCH) ? (uint32_t)a2 : 1u;
+            if (fuel <= 0 || fuel > AV_MAX_FUEL_BUDGET ||
+                (uint64_t)fuel > (uint64_t)AV_MAX_FUEL_BUDGET / (uint64_t)iters) {
+                av_fuse_record_fault(v, caller_tenant, 5);
+                return AV_ERR_INVALID_ARG;
+            }
+
+            AvCapSlot *slot = &v->caps[cidx];
+            if (!atomic_load_explicit(&slot->in_use, memory_order_acquire)) return AV_ERR_INVALID_ARG;
+            if (slot->tenant_id != caller_tenant) {
+                av_fuse_record_fault(v, caller_tenant, 4);
+                return AV_ERR_TENANT_MISMATCH;
+            }
+
+            bool exclusive = (atomic_load_explicit(&slot->is_stateful, memory_order_acquire) != 0u);
+            if (exclusive) {
+                av_slot_lock_exclusive(slot);
+            } else {
+                av_slot_lock_shared(slot);
+                /* SEC-26: If a concurrent admission promoted slot to stateful, upgrade to exclusive */
+                if (atomic_load_explicit(&slot->is_stateful, memory_order_acquire) != 0u) {
+                    av_slot_unlock_shared(slot);
+                    exclusive = true;
+                    av_slot_lock_exclusive(slot);
+                }
+            }
+
+            /* SEC-26: Re-check quarantine, ownership, and rights INSIDE slot lock */
+            if (atomic_load_explicit(&t->fuse.tripped, memory_order_acquire)) {
+                if (exclusive) av_slot_unlock_exclusive(slot, false);
+                else av_slot_unlock_shared(slot);
+                return AV_ERR_QUARANTINED;
+            }
+            uint64_t s_rights = atomic_load_explicit(&slot->rights_mask, memory_order_acquire);
+            if (!atomic_load_explicit(&slot->in_use, memory_order_acquire) ||
+                slot->tenant_id != caller_tenant || !(s_rights & AV_RIGHT_EXEC)) {
+                if (exclusive) av_slot_unlock_exclusive(slot, false);
+                else av_slot_unlock_shared(slot);
+                return AV_ERR_RIGHTS;
+            }
+
+            AvStellaKernelFn fn = (AvStellaKernelFn)atomic_load_explicit(&slot->entry_rx, memory_order_acquire);
+            SolV5CapEnv *env = slot->state_env;
+            uint32_t ab_idx = atomic_load_explicit(&slot->active_build_idx, memory_order_acquire);
+            if (!fn || !env || ab_idx >= 2u || !v->builds[cidx][ab_idx].valid) {
+                if (exclusive) av_slot_unlock_exclusive(slot, false);
+                else av_slot_unlock_shared(slot);
+                return AV_ERR_INVALID_ARG;
+            }
+
+            /* SEC-24: Re-verify runtime SolV5CapEnv descriptors against active build contract */
+            AvStatus env_st = av_validate_contract_and_env(&v->builds[cidx][ab_idx].contract, env);
+            if (env_st != AV_OK) {
+                if (exclusive) av_slot_unlock_exclusive(slot, false);
+                else av_slot_unlock_shared(slot);
+                av_fuse_record_fault(v, caller_tenant, 2);
+                return env_st;
+            }
+
+            int64_t r = 0;
+            int64_t env_status = SOL_V5_OK;
+            uint32_t done = 0u;
+            for (; done < iters; done++) {
+                env->status = SOL_V5_OK;
+                r = fn(env, fuel);
+                env_status = env->status;
+                if (env_status != SOL_V5_OK) {
+                    done++;
+                    break;
+                }
+            }
+
+            if (exclusive) {
+                uint64_t inv = atomic_load_explicit(&slot->invocations, memory_order_relaxed);
+                atomic_store_explicit(&slot->invocations, inv + (uint64_t)done, memory_order_relaxed);
+                av_slot_unlock_exclusive(slot, false);
+            } else {
+                atomic_fetch_add_explicit(&slot->invocations, (uint64_t)done, memory_order_relaxed);
+                av_slot_unlock_shared(slot);
+            }
+
+            if (env_status == SOL_V5_TRAP_FUEL_EXHAUSTED) {
+                av_fuse_record_fault(v, caller_tenant, 5);
+                *out_ret = r;
+                return AV_ERR_FUEL_EXHAUSTED;
+            }
+            *out_ret = r;
+            return AV_OK;
+        }
+
+        default:
+            return AV_ERR_INVALID_ARG;
+    }
+}
+
+AV_API AvStatus av_syscall_dispatch(AvVisor *v, uint8_t caller_tenant, AvSyscallNum sysno,
+                                    uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3,
+                                    int64_t *out_ret) {
+    if (!v || !out_ret) return AV_ERR_INVALID_ARG;
+    if (caller_tenant >= AV_MAX_TENANTS) return AV_ERR_INVALID_ARG;
+    uint32_t tidx = av_nospec_index(caller_tenant, AV_MAX_TENANTS);
+    AvTenant *t = &v->tenants[tidx];
+    if (!t->active) return AV_ERR_INVALID_ARG;
+    if (atomic_load_explicit(&t->fuse.tripped, memory_order_acquire))
+        return AV_ERR_QUARANTINED;
+
+    uint64_t t_rights = atomic_load_explicit(&t->rights_mask, memory_order_acquire);
+    atomic_fetch_add_explicit(&t->dissolved_syscalls, 1ULL, memory_order_relaxed);
+
+    return av_syscall_exec_one(v, t, caller_tenant, t_rights, sysno, a0, a1, a2, a3, out_ret);
+}
+
+/* Zero-Trap Capability SQE/CQE Submission Ring */
+AV_API AvStatus av_syscall_batch(AvVisor *v, uint8_t caller_tenant,
+                                 const AvSqe *sqes, AvCqe *cqes,
+                                 uint32_t count, uint32_t *out_completed) {
+    if (!v || !sqes || !cqes || count == 0u || count > AV_BATCH_MAX)
+        return AV_ERR_INVALID_ARG;
+    if (caller_tenant >= AV_MAX_TENANTS) return AV_ERR_INVALID_ARG;
+    uint32_t tidx = av_nospec_index(caller_tenant, AV_MAX_TENANTS);
+    AvTenant *t = &v->tenants[tidx];
+    if (!t->active) return AV_ERR_INVALID_ARG;
+    if (atomic_load_explicit(&t->fuse.tripped, memory_order_acquire)) {
+        if (out_completed) *out_completed = 0u;
+        return AV_ERR_QUARANTINED;
+    }
+
+    uint64_t t_rights = atomic_load_explicit(&t->rights_mask, memory_order_acquire);
+    uint32_t completed = 0u;
+
+    for (uint32_t i = 0; i < count; i++) {
+        /* SEC-35: Check fuse on EVERY iteration so cross-thread quarantine halts even AV_OK streaks */
+        if (atomic_load_explicit(&t->fuse.tripped, memory_order_acquire)) {
+            for (uint32_t j = i; j < count; j++) {
+                cqes[j].status = AV_ERR_QUARANTINED;
+                cqes[j].ret = 0;
+            }
+            break;
+        }
+        int64_t ret = 0;
+        AvStatus st = av_syscall_exec_one(v, t, caller_tenant, t_rights,
+                                          sqes[i].sysno, sqes[i].a0, sqes[i].a1,
+                                          sqes[i].a2, sqes[i].a3, &ret);
+        cqes[i].status = st;
+        cqes[i].ret = ret;
+        completed++;
+
+        if (st != AV_OK) {
+            if (atomic_load_explicit(&t->fuse.tripped, memory_order_acquire)) {
+                for (uint32_t j = i + 1u; j < count; j++) {
+                    cqes[j].status = AV_ERR_QUARANTINED;
+                    cqes[j].ret = 0;
+                }
+                break;
+            }
+            t_rights = atomic_load_explicit(&t->rights_mask, memory_order_acquire);
+        }
+    }
+
+    atomic_fetch_add_explicit(&t->dissolved_syscalls, (uint64_t)completed, memory_order_relaxed);
+    atomic_fetch_add_explicit(&v->total_batch_dispatches, 1ULL, memory_order_relaxed);
+    if (out_completed) *out_completed = completed;
+    return atomic_load_explicit(&t->fuse.tripped, memory_order_acquire) ? AV_ERR_QUARANTINED : AV_OK;
+}
+
+/* =========================================================================
+ * Constant-Time Timing Audit: RDTSCP Dudect Welch t-Test Auditor
+ * ========================================================================= */
+static int av_cmp_u64(const void *a, const void *b) {
+    uint64_t ua = *(const uint64_t *)a;
+    uint64_t ub = *(const uint64_t *)b;
+    return (ua < ub) ? -1 : (ua > ub ? 1 : 0);
+}
+
+static AvDudectResult av_dudect_compute(uint64_t *a, uint64_t *b, uint32_t n) {
+    AvDudectResult r;
+    memset(&r, 0, sizeof(r));
+    r.samples_per_class = n;
+    if (n < 20u) return r;
+
+    qsort(a, n, sizeof(uint64_t), av_cmp_u64);
+    qsort(b, n, sizeof(uint64_t), av_cmp_u64);
+
+    /* Dudect standard percentile cropping (drop lowest 5% and highest 10% preemption outliers) */
+    uint32_t lo = n / 20u;
+    uint32_t hi = n - (n / 10u);
+    if (hi <= lo + 2u) { lo = 0u; hi = n; }
+    uint32_t m = hi - lo;
+    r.cropped_per_class = m;
+
+    double sum_a = 0.0, sum_b = 0.0;
+    for (uint32_t i = lo; i < hi; i++) {
+        sum_a += (double)a[i];
+        sum_b += (double)b[i];
+    }
+    double ma = sum_a / (double)m;
+    double mb = sum_b / (double)m;
+
+    double va = 0.0, vb = 0.0;
+    for (uint32_t i = lo; i < hi; i++) {
+        double da = (double)a[i] - ma;
+        double db = (double)b[i] - mb;
+        va += da * da;
+        vb += db * db;
+    }
+    va /= (double)(m - 1u);
+    vb /= (double)(m - 1u);
+
+    r.mean_class_a_cycles = ma;
+    r.mean_class_b_cycles = mb;
+    r.sd_class_a_cycles = sqrt(va);
+    r.sd_class_b_cycles = sqrt(vb);
+
+    double se = sqrt((va + vb) / (double)m);
+    if (se > 1e-12) {
+        r.welch_t = (ma - mb) / se;
+    } else {
+        r.welch_t = (ma == mb) ? 0.0 : ((ma > mb) ? 999.0 : -999.0);
+    }
+    r.abs_welch_t = fabs(r.welch_t);
+    double sp = sqrt(0.5 * (va + vb));
+    r.cohens_d = (sp > 1e-12) ? ((ma - mb) / sp) : 0.0;
+    r.leak_detected = (r.abs_welch_t > 4.5);
+    return r;
+}
+
+static AvDudectResult av_dudect_run_cmp_harness(bool use_ct, uint32_t samples_per_class) {
+    if (samples_per_class < 100u) samples_per_class = 100u;
+    if (samples_per_class > 50000u) samples_per_class = 50000u;
+
+    uint64_t *ta = (uint64_t *)calloc(samples_per_class, sizeof(uint64_t));
+    uint64_t *tb = (uint64_t *)calloc(samples_per_class, sizeof(uint64_t));
+    if (!ta || !tb) {
+        free(ta); free(tb);
+        AvDudectResult empty; memset(&empty, 0, sizeof(empty)); return empty;
+    }
+
+    uint8_t secret[256], class_a[256], class_b[256];
+    for (uint32_t i = 0; i < 256u; i++) {
+        secret[i]  = (uint8_t)(i * 37u + 13u);
+        class_a[i] = secret[i];
+        class_b[i] = secret[i];
+    }
+    class_a[255] ^= 0xFFu;
+    class_b[0]   ^= 0xFFu;
+
+    volatile uint64_t sink = 0;
+    for (uint32_t w = 0; w < 200u; w++) {
+        sink += (uint64_t)(use_ct ? av_ct_eq(secret, class_a, 256u)
+                                  : av_leaky_early_cmp_control(secret, class_a, 256u));
+    }
+
+    uint64_t rng = 0x9E3779B97F4A7C15ULL;
+    for (uint32_t i = 0; i < samples_per_class; i++) {
+        rng ^= rng << 13; rng ^= rng >> 7; rng ^= rng << 17;
+        bool a_first = (rng & 1ULL) != 0ULL;
+        for (int pass = 0; pass < 2; pass++) {
+            bool is_a = (pass == 0) ? a_first : !a_first;
+            const uint8_t *inp = is_a ? class_a : class_b;
+            av_spec_barrier();
+            uint64_t c0 = av_rdtscp_cycles();
+            bool res = use_ct ? av_ct_eq(secret, inp, 256u)
+                              : av_leaky_early_cmp_control(secret, inp, 256u);
+            uint64_t c1 = av_rdtscp_cycles();
+            sink += (uint64_t)res;
+            if (is_a) ta[i] = c1 - c0;
+            else      tb[i] = c1 - c0;
+        }
+    }
+    (void)sink;
+
+    AvDudectResult res = av_dudect_compute(ta, tb, samples_per_class);
+    free(ta);
+    free(tb);
+    return res;
+}
+
+AV_API AvDudectResult av_dudect_audit_ct(uint32_t samples_per_class) {
+    return av_dudect_run_cmp_harness(true, samples_per_class);
+}
+
+AV_API AvDudectResult av_dudect_audit_leaky_control(uint32_t samples_per_class) {
+    return av_dudect_run_cmp_harness(false, samples_per_class);
+}
+
+AV_API AvDudectResult av_dudect_audit_receipt(const AvVisor *v, const AvReceipt *r,
+                                              const uint8_t *code, uint32_t code_len,
+                                              uint32_t samples_per_class) {
+    AvDudectResult empty;
+    memset(&empty, 0, sizeof(empty));
+    if (!v || !r || !code || code_len == 0u) return empty;
+    if (samples_per_class < 50u) samples_per_class = 50u;
+    if (samples_per_class > 2000u) samples_per_class = 2000u;
+
+    uint64_t *ta = (uint64_t *)calloc(samples_per_class, sizeof(uint64_t));
+    uint64_t *tb = (uint64_t *)calloc(samples_per_class, sizeof(uint64_t));
+    if (!ta || !tb) { free(ta); free(tb); return empty; }
+
+    AvReceipt ra = *r;
+    AvReceipt rb = *r;
+    ra.signature[63] &= 0x0Fu;
+    rb.signature[63] &= 0x0Fu;
+    ra.signature[32] ^= 0x01u;
+    rb.signature[62] ^= 0x01u;
+
+    volatile int sink = 0;
+    for (uint32_t w = 0; w < 8u; w++) {
+        sink += (int)av_receipt_verify(v, &ra, code, code_len);
+    }
+    uint64_t rng = 0xD1B54A32D192ED03ULL;
+    for (uint32_t i = 0; i < samples_per_class; i++) {
+        rng ^= rng << 13; rng ^= rng >> 7; rng ^= rng << 17;
+        bool a_first = (rng & 1ULL) != 0ULL;
+        for (int pass = 0; pass < 2; pass++) {
+            bool is_a = (pass == 0) ? a_first : !a_first;
+            const AvReceipt *rec = is_a ? &ra : &rb;
+            av_spec_barrier();
+            uint64_t c0 = av_rdtscp_cycles();
+            AvStatus st = av_receipt_verify(v, rec, code, code_len);
+            uint64_t c1 = av_rdtscp_cycles();
+            sink += (int)st;
+            if (is_a) ta[i] = c1 - c0;
+            else      tb[i] = c1 - c0;
+        }
+    }
+    (void)sink;
+
+    AvDudectResult res = av_dudect_compute(ta, tb, samples_per_class);
+    free(ta);
+    free(tb);
+    return res;
+}
+
+/* =========================================================================
+ * Live OS Memory Footprint & Residency Audit (/proc/self/status)
+ * ========================================================================= */
+AV_API AvMemoryAudit av_audit_memory_footprint(void) {
+    AvMemoryAudit a;
+    memset(&a, 0, sizeof(a));
+    FILE *fp = fopen("/proc/self/status", "r");
+    if (!fp) return a;
+    char line[256];
+    while (fgets(line, sizeof(line), fp)) {
+        unsigned long long val = 0;
+        if (sscanf(line, "VmRSS: %llu kB", &val) == 1)       a.vm_rss_kib = val;
+        else if (sscanf(line, "VmHWM: %llu kB", &val) == 1)  a.vm_hwm_kib = val;
+        else if (sscanf(line, "VmSize: %llu kB", &val) == 1) a.vm_size_kib = val;
+        else if (sscanf(line, "VmData: %llu kB", &val) == 1) a.vm_data_kib = val;
+        else if (sscanf(line, "VmStk: %llu kB", &val) == 1)  a.vm_stk_kib = val;
+        else if (sscanf(line, "Threads: %llu", &val) == 1)   a.threads = (uint32_t)val;
+    }
+    fclose(fp);
+    a.ok = (a.vm_rss_kib > 0);
+    return a;
+}

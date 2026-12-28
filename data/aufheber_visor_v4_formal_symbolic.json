@@ -1,0 +1,93 @@
+{
+  "version": "4.0.0",
+  "verifier": "SymPy_Exact_Symbolic_and_BV_Mirror_of_SMT_LIB2",
+  "passed": 12,
+  "total": 12,
+  "all_proven": true,
+  "theorems": [
+    {
+      "id": "T1",
+      "theorem": "Unimodular Bridge Bijectivity (tau_ba o tau_ab = id mod 2^64)",
+      "method": "SymPy exact ring Z[c0,c1] -> quotient Z/2^64Z",
+      "proven": true,
+      "detail": "rc0-c0=0, rc1-c1=0, det(M)=1"
+    },
+    {
+      "id": "T2",
+      "theorem": "DAD State Commutation (Step_B o tau_ab = tau_ab o Step_A mod 2^64)",
+      "method": "SymPy exact polynomial identity over Z[c0,c1,d]",
+      "proven": true,
+      "detail": "diff_u0=0, diff_u1=0"
+    },
+    {
+      "id": "T3",
+      "theorem": "DAD Output Invariance (y_A == y_B mod 2^64)",
+      "method": "SymPy exact polynomial identity over Z[c0,c1,d]",
+      "proven": true,
+      "detail": "y_a - y_b = 0"
+    },
+    {
+      "id": "T4",
+      "theorem": "Memory Voucher 64-bit Offset+Length Overflow Safety",
+      "method": "Exact interval bound on [0, 2^32-1]^3 in BV64",
+      "proven": true,
+      "detail": "max(off+nbytes)=8589934590 < 2^64-1=18446744073709551615; zero wrap possible"
+    },
+    {
+      "id": "T5",
+      "theorem": "Tier-0 Fault Circuit Breaker Blast-Radius Monotonicity",
+      "method": "SymPy SAT refutation of negated invariant",
+      "proven": true,
+      "detail": "satisfiable(negated) == False (UNSAT)"
+    },
+    {
+      "id": "T6",
+      "theorem": "Spectre-v1 av_nospec_index Branchless Mask Soundness",
+      "method": "Exact 2-branch BV32 algebraic case proof + boundary verification",
+      "proven": true,
+      "detail": "Case idx<limit: idx&~0=idx<limit; Case idx>=limit: idx&0=0<limit (limit>=1)"
+    },
+    {
+      "id": "T7",
+      "theorem": "AvVoucherHandle Offset Addition Zero Carry into Generation/Tenant Bits",
+      "method": "Exact BV32/BV64 carry-free guard proof + boundary check",
+      "proven": true,
+      "detail": "delta <= 2^32-1-cur_off => cur_off+delta <= 2^32-1 => upper 32 bits invariant"
+    },
+    {
+      "id": "T8",
+      "theorem": "AvCapSlot 64-bit rw_state Bitfield Non-Interference & Reader Overflow Safety",
+      "method": "Exact carry-free BV64 bitfield partition proof",
+      "proven": true,
+      "detail": "readers < 0xFFFFFFFE => bit-31 carry_out = 0 => writer & epoch bits strictly preserved"
+    },
+    {
+      "id": "T9",
+      "theorem": "Ring Pipe 64-bit Modular Wrap-Around Capacity Safety",
+      "method": "Exact Abelian group identity in Z/2^64Z + wrap-boundary verification",
+      "proven": true,
+      "detail": "((head+nbytes)-tail) mod 2^64 = (used+nbytes) <= 4096 across 2^64 wrap boundary"
+    },
+    {
+      "id": "T10",
+      "theorem": "Batch Ring Quarantine Monotonicity (No Post-Trip Execution)",
+      "method": "SymPy SAT refutation of negated invariant",
+      "proven": true,
+      "detail": "satisfiable(negated) == False (UNSAT)"
+    },
+    {
+      "id": "T11",
+      "theorem": "Batched Capability Execution Cumulative Fuel Bound & Zero Overflow (SEC-28)",
+      "method": "Exhaustive exact integer bound proof over all iters in [1..4096]",
+      "proven": true,
+      "detail": "For all iters in [1..4096], floor(10^7/iters)*iters <= 10^7 < 2^64; zero fuel amplification"
+    },
+    {
+      "id": "T12",
+      "theorem": "Runtime SolV5CapEnv Slice Capacity & Non-Wrap Invariant (SEC-24)",
+      "method": "Exact BV64 non-overflow order-preservation proof over elem_sz in {1,2,4,8}",
+      "proven": true,
+      "detail": "len <= cap <= floor((2^64-1)/elem_sz) => len*elem_sz <= cap*elem_sz <= 2^64-1 (zero wrap)"
+    }
+  ]
+}

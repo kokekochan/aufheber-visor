@@ -1,0 +1,14 @@
+{
+  "version": "4.0.0",
+  "iterations": 100000,
+  "crashes": 0,
+  "elapsed_ms": 6194.709,
+  "ops_per_sec": 16142.8,
+  "modes": {
+    "stella_x86_decode_verify": 20000,
+    "syscall_dispatch": 20000,
+    "voucher_abi": 20000,
+    "receipt_ed25519": 20000,
+    "batch_ring_and_audit": 20000
+  }
+}

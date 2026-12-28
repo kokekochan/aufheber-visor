@@ -1,0 +1,12 @@
+{
+  "iterations": 50000,
+  "crashes": 0,
+  "elapsed_ms": 506.554,
+  "ops_per_sec": 98706.1,
+  "modes": {
+    "stella_x86_decode_verify": 12500,
+    "syscall_dispatch": 12500,
+    "voucher_abi": 12500,
+    "receipt_ed25519": 12500
+  }
+}

@@ -1,0 +1,92 @@
+load("@rules_cc//cc:defs.bzl", "cc_binary", "cc_library", "cc_test")
+
+package(default_visibility = ["//visibility:private"])
+
+HARDENED_COPTS = [
+    "-std=c11",
+    "-O3",
+    "-fvisibility=hidden",
+    "-ffunction-sections",
+    "-fdata-sections",
+    "-fstack-protector-strong",
+    "-D_FORTIFY_SOURCE=2",
+    "-Wall",
+    "-Wextra",
+    "-Werror",
+]
+
+STRICT_COPTS = HARDENED_COPTS + [
+    "-Wformat=2",
+    "-Wshadow",
+]
+
+HARDENED_LINKOPTS = [
+    "-Wl,-z,relro",
+    "-Wl,-z,now",
+    "-Wl,-z,noexecstack",
+    "-Wl,--gc-sections",
+    "-pthread",
+    "-lm",
+]
+
+# Hermetically vendored core verification, sealing, and cryptographic primitives
+cc_library(
+    name = "aufheber_core",
+    srcs = [
+        "third_party/aufheber_core/src/alkahest_seal.c",
+        "third_party/aufheber_core/src/sol_crypto_ed25519_v5.c",
+        "third_party/aufheber_core/src/stella_v5_verifier.c",
+    ],
+    hdrs = [
+        "third_party/aufheber_core/include/alkahest_seal.h",
+        "third_party/aufheber_core/include/crypto_ed25519.h",
+        "third_party/aufheber_core/include/stella_v5_verifier.h",
+    ],
+    copts = HARDENED_COPTS,
+    includes = ["third_party/aufheber_core/include"],
+    linkopts = HARDENED_LINKOPTS,
+)
+
+# Public C11 library: AUFHEBER-VISOR v4.0.0
+cc_library(
+    name = "aufheber_visor",
+    srcs = ["src/aufheber_visor.c"],
+    hdrs = ["include/aufheber_visor.h"],
+    copts = STRICT_COPTS,
+    includes = ["include"],
+    linkopts = HARDENED_LINKOPTS,
+    visibility = ["//visibility:public"],
+    deps = [":aufheber_core"],
+)
+
+# 48-vector Security & Concurrency + Dudect Constant-Time + Batch Ring Benchmark Suite
+cc_test(
+    name = "aufheber_visor_test",
+    size = "medium",
+    srcs = ["src/aufheber_visor_bench.c"],
+    args = ["/tmp/aufheber_visor_bazel_v4_bench.json"],
+    copts = STRICT_COPTS,
+    linkopts = HARDENED_LINKOPTS,
+    deps = [":aufheber_visor"],
+)
+
+# Standalone deterministic 100,000-iteration 5-mode fuzz regression test
+cc_test(
+    name = "aufheber_visor_fuzz_smoke_test",
+    size = "small",
+    srcs = ["tests/fuzz_visor.c"],
+    args = ["100000"],
+    copts = STRICT_COPTS + ["-DAV_FUZZ_STANDALONE"],
+    linkopts = HARDENED_LINKOPTS,
+    deps = [":aufheber_visor"],
+)
+
+# LibFuzzer / OSS-Fuzz entry point (build with --copt=-fsanitize=fuzzer,address,undefined)
+cc_binary(
+    name = "aufheber_visor_libfuzzer",
+    srcs = ["tests/fuzz_visor.c"],
+    copts = STRICT_COPTS,
+    linkopts = HARDENED_LINKOPTS,
+    tags = ["manual"],
+    deps = [":aufheber_visor"],
+)

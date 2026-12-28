@@ -1,0 +1,103 @@
+{
+  "version": "2.0.0",
+  "host_kernel": "Linux 7.3.6-17-omarchy x86_64",
+  "epistemic_tag": "BARE_METAL_ADJUDICATED",
+  "posture_tag": "STRICT_0x2F_MSEAL_MDWE",
+  "kernel_posture": {
+    "observed_seals_hex": "0x3f",
+    "mfd_exec_supported": true,
+    "f_seal_exec_supported": true,
+    "mseal_supported": true,
+    "mseal_errno": 0,
+    "mdwe_supported": true,
+    "mdwe_errno": 0,
+    "cpuid_pku": false,
+    "cpuid_ospke": false,
+    "crypto_selftest_ok": true
+  },
+  "redteam": {
+    "passed": 26,
+    "total": 26,
+    "cases": {
+      "RT-01_raw_syscall_0F05": true,
+      "RT-02_legacy_int80_CD80": true,
+      "RT-03_indirect_jmp_FFE0": true,
+      "RT-04_rip_relative_leak": true,
+      "RT-05_redundant_rex_4090": true,
+      "RT-06_unbounded_inf_loop": true,
+      "RT-07_callee_saved_clobber": true,
+      "RT-08_voucher_oob_read": true,
+      "RT-09_voucher_ro_write": true,
+      "RT-10_voucher_stale_gen_aba": true,
+      "RT-11_cross_tenant_hijack": true,
+      "RT-12_forged_ed25519_receipt": true,
+      "RT-13_fuel_exhaustion_trap": true,
+      "RT-14_freya_tier0_fuse_quarantine": true,
+      "RT-15_aln01_host_ptr_pipe_vfs_blocked": true,
+      "RT-16_aln02_cross_tenant_cap_hijack_blocked": true,
+      "RT-17_aln02_cross_tenant_warm_cache_isolated": true,
+      "RT-18_aln04_unauth_voucher_revoke_free_blocked": true,
+      "RT-19_aln05_handle_offset_carry_blocked": true,
+      "RT-20_aln06_promote_right_enforced": true,
+      "RT-21_aln06_unbridged_swap_fail_closed": true,
+      "RT-22_aln06_cross_tenant_bridge_blocked": true,
+      "RT-23_aln07_kernel_ring_tamper_and_vfs_write": true,
+      "RT-24_aln09_contract_padding_invariance": true,
+      "RT-25_aln11_invalid_fuel_bounds_blocked": true,
+      "RT-26_decode_only_mode_bypass_blocked": true
+    }
+  },
+  "dad_live_swap": {
+    "n_swaps": 10000,
+    "verified_mismatches": 0,
+    "positive_glitch_control_mismatches": 100,
+    "positive_glitch_control_trials": 100,
+    "mean_ns": 29.304,
+    "p50_ns": 30.000,
+    "p95_ns": 30.000,
+    "p99_ns": 30.000
+  },
+  "mt_contention_stress": {
+    "threads_exec": 3,
+    "threads_swapper": 1,
+    "total_exec_ops": 150000,
+    "error_ops": 0,
+    "concurrent_swaps": 55640,
+    "expected_c0": 150000,
+    "observed_c0": 150000,
+    "expected_c1": 1,
+    "observed_c1": 1,
+    "corruptions": 0,
+    "wall_ms": 25.123,
+    "exact_pass": true
+  },
+  "benchmarks_ns": {
+    "os_getpid": {"n": 2000, "batch": 100, "mean": 119.989, "p50": 118.000, "p95": 135.000, "p99": 168.000},
+    "av_getpid": {"n": 2000, "batch": 100, "mean": 5.037, "p50": 5.000, "p95": 5.000, "p99": 6.000},
+    "av_exec_cap": {"n": 2000, "batch": 100, "mean": 15.127, "p50": 15.000, "p95": 15.000, "p99": 17.000},
+    "os_pipe_64b": {"n": 1000, "batch": 50, "mean": 567.670, "p50": 558.000, "p95": 641.000, "p99": 696.000},
+    "av_pipe_64b": {"n": 1000, "batch": 50, "mean": 34.056, "p50": 32.000, "p95": 44.000, "p99": 51.000},
+    "os_vfs_open_read64": {"n": 1000, "batch": 20, "mean": 2168.178, "p50": 2139.000, "p95": 2411.000, "p99": 2634.000},
+    "av_vfs_open_read64": {"n": 1000, "batch": 20, "mean": 41.181, "p50": 40.000, "p95": 45.000, "p99": 69.000},
+    "os_fork_exit": {"n": 100, "mean": 361220.170, "p50": 368280.000, "p95": 482340.000, "p99": 718160.000},
+    "av_cold_admit": {"n": 100, "mean": 211357.140, "p50": 205980.000, "p95": 240631.000, "p99": 271730.000},
+    "av_warm_receipt": {"n": 100, "mean": 1946.700, "p50": 1700.000, "p95": 2520.000, "p99": 11460.000}
+  },
+  "speedups_live_p50": {
+    "getpid_vs_os": 23.600,
+    "pipe_64b_vs_os": 17.438,
+    "vfs_open_read64_vs_os": 53.475,
+    "warm_receipt_vs_fork": 216.635
+  },
+  "ram_juche": {
+    "baseline_1t_vm_rss_kib": 3024,
+    "vm_rss_kib": 3584,
+    "vm_hwm_kib": 3584,
+    "vm_size_kib": 6120,
+    "vm_data_kib": 1460,
+    "vm_stk_kib": 136,
+    "threads": 1,
+    "self_elf_bytes": 149688
+  },
+  "sink_checksum": 465582060000
+}

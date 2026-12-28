@@ -1,0 +1,10 @@
+prefix=/usr/local
+exec_prefix=${prefix}
+libdir=${exec_prefix}/lib
+includedir=${prefix}/include/aufheber_visor
+
+Name: aufheber-visor
+Description: AUFHEBER-VISOR v4.0.0 Hardened Zero-Trap Capability Hypervisor
+Version: 4.0.0
+Libs: -L${libdir} -laufheber_visor -pthread -lm
+Cflags: -I${includedir}

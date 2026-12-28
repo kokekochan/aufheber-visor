@@ -1,0 +1,68 @@
+name: AUFHEBER-VISOR v4.0.0 CI
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+    branches: [ main ]
+
+permissions:
+  contents: read
+
+jobs:
+  linux-hardened-make:
+    name: Make + ELF/PKU/Spectre Hardening + ASan/UBSan + 100k Fuzz (${{ matrix.cc }})
+    runs-on: ubuntu-24.04
+    strategy:
+      matrix:
+        cc: [gcc, clang]
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build & Run 48-Vector Security Suite + Dudect + Nano + MT Stress
+        run: make CC=${{ matrix.cc }} all test
+      - name: Verify ELF Hardening, PKU WRPKRU Gate, Spectre SBB Mask & AV_API-Only DSO
+        run: |
+          make check-hardening
+          readelf -dW libaufheber_visor.so | grep -q BIND_NOW
+          readelf -lW libaufheber_visor.so | grep -q GNU_RELRO
+          objdump -d libaufheber_visor.so | grep -q wrpkru
+          objdump -d build/aufheber_visor.o | grep -q sbb
+          SYM_COUNT=$(nm -D --defined-only libaufheber_visor.so | grep ' T ' | wc -l)
+          echo "Exported dynamic function symbols: $SYM_COUNT"
+          test "$SYM_COUNT" -le 32
+          ! nm -D --defined-only libaufheber_visor.so | grep ' T ' | grep -vE ' T av_'
+      - name: Run ASan + UBSan Suite & 100,000-Iteration 5-Mode Fuzz Campaign
+        run: make CC=${{ matrix.cc }} sanitize
+      - name: Verify Python ctypes Memory Audit & ABI 4.0.0
+        run: python3 python/aufheber_visor.py
+
+  linux-cmake:
+    name: CMake + CTest
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Configure, Build & Test
+        run: |
+          cmake -S . -B build-cmake -DCMAKE_BUILD_TYPE=Release
+          cmake --build build-cmake -j
+          ctest --test-dir build-cmake --output-on-failure
+
+  linux-bazel:
+    name: Bazel 7+ Bzlmod Hermetic Build & Test
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Bazel Test
+        run: bazel test --test_output=errors //...
+
+  formal-smt2:
+    name: Z3 QF_BV (12 Theorems) + SymPy Symbolic Verification
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Z3 & Verify All 12 Proof Obligations
+        run: |
+          sudo apt-get update && sudo apt-get install -y z3 python3-sympy
+          z3 formal/aufheber_visor_invariants.smt2 | tee /tmp/z3_out.txt
+          test "$(grep -c '^unsat$' /tmp/z3_out.txt)" -eq 12
+          python3 formal/verify_invariants_symbolic.py

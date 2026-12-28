@@ -1,0 +1,9 @@
+{
+  "abi_version": "2.0.0",
+  "vm_rss_kib": 13364,
+  "vm_rss_mib": 13.05,
+  "vm_hwm_kib": 13364,
+  "vm_size_kib": 222320,
+  "threads": 1,
+  "ok": true
+}

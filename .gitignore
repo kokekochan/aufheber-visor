@@ -1,0 +1,34 @@
+# Compiled build artifacts
+build/
+build-cmake/
+bazel-*
+*.o
+*.a
+*.so
+*.so.*
+aufheber_visor_bench
+aufheber_visor_nano
+aufheber_visor_fuzz
+
+# LaTeX auxiliary outputs
+*.aux
+*.bbl
+*.blg
+*.fdb_latexmk
+*.fls
+*.log
+*.out
+*.toc
+
+# Python caches
+__pycache__/
+*.pyc
+*.pyo
+
+# Scratch, local bundles, & temporary archives
+.scratch/
+*.tmp
+*.bundle
+aufheber_visor_baremetal_kit.tar.gz
+aufheber_visor_baremetal_results*.tar.gz
+aufheber_visor_v*_baremetal_results*.tar.gz

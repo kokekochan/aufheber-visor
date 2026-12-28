@@ -1,0 +1,14 @@
+{
+  "runtime": "aufheber_visor_nano_freestanding_nostdlib",
+  "version": "4.0.0",
+  "voucher_guard_ok": true,
+  "memfd_seals_dec": 47,
+  "batch_100k_elapsed_ns": 209744,
+  "per_op_picoseconds": 2097,
+  "vm_rss_kib": 944,
+  "vm_hwm_kib": 944,
+  "vm_size_kib": 8220,
+  "vm_data_kib": 0,
+  "threads": 1,
+  "sink": 100750000
+}
