@@ -144,7 +144,22 @@ static uint64_t nano_parse_kib(const char *line) {
     return v;
 }
 
-void _start(void) {
+void av_nano_main(void) __attribute__((used, noreturn, noinline));
+
+__asm__(
+    ".section .text._start,\"ax\",@progbits\n\t"
+    ".globl _start\n\t"
+    ".type _start, @function\n\t"
+    "_start:\n\t"
+    "xorl %ebp, %ebp\n\t"
+    "andq $-16, %rsp\n\t"
+    "call av_nano_main\n\t"
+    "ud2\n\t"
+    ".size _start, .-_start\n\t"
+    ".previous\n"
+);
+
+void av_nano_main(void) {
     /* 1. Guard-paged memory voucher [PROT_NONE | 4KiB RW | PROT_NONE] */
     long base = sc6(NR_MMAP, 0L, 12288L, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1L, 0L);
     int voucher_ok = 0;

@@ -2,10 +2,9 @@ load("@rules_cc//cc:defs.bzl", "cc_binary", "cc_library", "cc_test")
 
 package(default_visibility = ["//visibility:private"])
 
-HARDENED_COPTS = [
+CORE_COPTS = [
     "-std=c11",
     "-O3",
-    "-fvisibility=hidden",
     "-ffunction-sections",
     "-fdata-sections",
     "-fstack-protector-strong",
@@ -15,7 +14,8 @@ HARDENED_COPTS = [
     "-Werror",
 ]
 
-STRICT_COPTS = HARDENED_COPTS + [
+STRICT_COPTS = CORE_COPTS + [
+    "-fvisibility=hidden",
     "-Wformat=2",
     "-Wshadow",
 ]
@@ -42,7 +42,7 @@ cc_library(
         "third_party/aufheber_core/include/crypto_ed25519.h",
         "third_party/aufheber_core/include/stella_v5_verifier.h",
     ],
-    copts = HARDENED_COPTS,
+    copts = CORE_COPTS,
     includes = ["third_party/aufheber_core/include"],
     linkopts = HARDENED_LINKOPTS,
 )
@@ -67,7 +67,10 @@ cc_test(
     args = ["/tmp/aufheber_visor_bazel_v4_bench.json"],
     copts = STRICT_COPTS,
     linkopts = HARDENED_LINKOPTS,
-    deps = [":aufheber_visor"],
+    deps = [
+        ":aufheber_core",
+        ":aufheber_visor",
+    ],
 )
 
 # Standalone deterministic 100,000-iteration 5-mode fuzz regression test
@@ -78,7 +81,10 @@ cc_test(
     args = ["100000"],
     copts = STRICT_COPTS + ["-DAV_FUZZ_STANDALONE"],
     linkopts = HARDENED_LINKOPTS,
-    deps = [":aufheber_visor"],
+    deps = [
+        ":aufheber_core",
+        ":aufheber_visor",
+    ],
 )
 
 # LibFuzzer / OSS-Fuzz entry point (build with --copt=-fsanitize=fuzzer,address,undefined)
@@ -88,5 +94,8 @@ cc_binary(
     copts = STRICT_COPTS,
     linkopts = HARDENED_LINKOPTS,
     tags = ["manual"],
-    deps = [":aufheber_visor"],
+    deps = [
+        ":aufheber_core",
+        ":aufheber_visor",
+    ],
 )

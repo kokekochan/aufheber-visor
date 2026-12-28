@@ -181,8 +181,12 @@ summary = {
     "all_proven": passed == len(results),
     "theorems": results,
 }
-out_path = "/home/sandbox/workspace/aufheber_visor/data/aufheber_visor_v4_formal_symbolic.json"
-with open(out_path, "w") as f:
+from pathlib import Path
+repo_root = Path(__file__).resolve().parent.parent
+out_dir = repo_root / "data"
+out_dir.mkdir(parents=True, exist_ok=True)
+out_path = out_dir / "aufheber_visor_v4_formal_symbolic.json"
+with open(out_path, "w", encoding="utf-8") as f:
     json.dump(summary, f, indent=2)
 print(f"\nFormal Symbolic Summary: {passed}/{len(results)} PROVEN -> {out_path}")
 sys.exit(0 if passed == len(results) else 1)
