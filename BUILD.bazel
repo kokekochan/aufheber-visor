@@ -47,7 +47,7 @@ cc_library(
     linkopts = HARDENED_LINKOPTS,
 )
 
-# Public C11 library: AUFHEBER-VISOR v4.0.0
+# Public C11 library: AUFHEBER-VISOR v4.1.0
 cc_library(
     name = "aufheber_visor",
     srcs = ["src/aufheber_visor.c"],
@@ -59,7 +59,7 @@ cc_library(
     deps = [":aufheber_core"],
 )
 
-# 48-vector Security & Concurrency + Dudect Constant-Time + Batch Ring Benchmark Suite
+# 56-vector Security & Concurrency + Dudect Constant-Time + Batch Ring Benchmark Suite
 cc_test(
     name = "aufheber_visor_test",
     size = "medium",

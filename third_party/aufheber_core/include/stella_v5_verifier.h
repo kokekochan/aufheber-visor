@@ -62,7 +62,8 @@ typedef struct {
     int64_t         live_count; /* +24 */
     int64_t         entry_cap;  /* +32 */
     uint64_t        slot_mask;  /* +40 */
-} SolV5Dict;                    /* 48 bytes */
+    int64_t         slot_cap;   /* +48: allocated int32_t slot count (SEC-37) */
+} SolV5Dict;                    /* 56 bytes */
 
 typedef struct {
     int64_t    status;                     /* +0   */
@@ -71,8 +72,8 @@ typedef struct {
     uint64_t   fuel_remaining;             /* +24  */
     int64_t    scalars[V5_MAX_SCALARS];    /* +32  (128 B) */
     SolV5Slice slices[V5_MAX_SLICES];      /* +160 (512 B) */
-    SolV5Dict  dicts[V5_MAX_DICTS];        /* +672 (384 B) */
-} SolV5CapEnv;                             /* 1056 bytes total */
+    SolV5Dict  dicts[V5_MAX_DICTS];        /* +672 (448 B) */
+} SolV5CapEnv;                             /* 1120 bytes total */
 
 /* ---- Decoder & Verifier Error Codes ---- */
 typedef enum {
@@ -102,7 +103,8 @@ typedef enum {
     V5_ERR_CAP_OOB = 23,
     V5_ERR_RO_VIOLATION = 24,
     V5_ERR_UNVERIFIED_BASE = 25,
-    V5_ERR_OOM = 26
+    V5_ERR_OOM = 26,
+    V5_ERR_PTR_LEAK = 27
 } StellaV5Error;
 
 /* ---- Decoded Instruction Categories ---- */
@@ -190,6 +192,7 @@ typedef struct {
     uint8_t  slice_is_ro[V5_MAX_SLICES];
     uint8_t  slice_elem_size[V5_MAX_SLICES];
     int64_t  slice_cap_bytes[V5_MAX_SLICES];
+    uint64_t dict_slot_cap[V5_MAX_DICTS]; /* SEC-37: minimum int32_t slot capacity per dict */
     uint32_t n_slices;
     uint32_t n_dicts;
     uint8_t  require_fuel_on_backedges;

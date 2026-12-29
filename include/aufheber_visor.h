@@ -1,16 +1,16 @@
-/* aufheber_visor.h — AUFHEBER-VISOR v4.0.0
+/* aufheber_visor.h — AUFHEBER-VISOR v4.1.0
  * Hardened Zero-Trap Capability Hypervisor & Low-Overhead Isolation Runtime
  *
  * Integrates verified, self-contained C11 components:
- *   1. Alkahest Seal (alkahest_seal.c): Seal-Before-Verify memfd + F_SEAL_EXEC + mseal(2) + MDWE + CPUID
- *   2. Stella v5 Verifier (stella_v5_verifier.c): Reentrant zero-static-state x86-64 SFI verifier
- *   3. Freestanding Crypto (sol_crypto_ed25519_v5.c): Zero-OpenSSL FIPS 180-4 SHA-256 + RFC 8032 Ed25519
- *   4. Guard-Paged Atomic Memory Vouchers: [PROT_NONE][payload][PROT_NONE] + atomic pin-drain + MADV_DONTNEED
- *   5. DAD Atomic RW-Seqlock: Clickless unimodular live capability swap with verified bridge handoff
- *   6. Tier-0 Fault Circuit Breaker + Cryptographic SHA-256 Audit Chain: Bounded blast radius + tamper-evident log
- *   7. Multi-Tier Hardware Isolation (Spectre-v1 nospec mask, TIER2 isolated MMU fault probe, TIER3 HW PKU WRPKRU)
+ *   1. Alkahest Seal (alkahest_seal.c): Seal-Before-Verify memfd + F_SEAL_FUTURE_WRITE|EXEC + mseal(2) + MDWE + CPUID
+ *   2. Stella v5 Verifier (stella_v5_verifier.c): Reentrant zero-static-state x86-64 SFI verifier (incl. Pass-5 ASLR pointer non-disclosure)
+ *   3. Freestanding Crypto (sol_crypto_ed25519_v5.c): Zero-OpenSSL FIPS 180-4 SHA-256 + RFC 8032 Ed25519 (small-order rejection)
+ *   4. Guard-Paged Atomic Memory Vouchers: [PROT_NONE][payload][PROT_NONE] + atomic pin-drain + per-tenant PKU + MADV_DONTNEED
+ *   5. DAD Atomic RW-Seqlock: Clickless unimodular live capability swap with verified bridge handoff & failure rollback
+ *   6. Tier-0 Fault Circuit Breaker + Cryptographic SHA-256 Audit Chain: Saturating blast-radius fuse + tamper-evident log
+ *   7. Multi-Tier Hardware Isolation (Spectre-v1 nospec mask, TIER2 isolated MMU fault probe, TIER3 per-tenant HW PKU WRPKRU)
  *   8. Zero-Trap Capability SQE/CQE Batch Ring + Fused VFS pread_path + O(1) Hashed Receipt Cache
- *   9. Constant-Time Timing Auditor: RDTSCP Dudect Welch t-test with calibrated leaky positive control
+ *   9. Constant-Time Timing Auditor: RDTSCP Dudect Welch t-test (av_ct_eq, receipt verify, and secret-key Ed25519 sign)
  */
 #ifndef AUFHEBER_VISOR_H
 #define AUFHEBER_VISOR_H
@@ -35,7 +35,7 @@ extern "C" {
 #endif
 
 #define AV_VERSION_MAJOR      4u
-#define AV_VERSION_MINOR      0u
+#define AV_VERSION_MINOR      1u
 #define AV_VERSION_PATCH      0u
 
 #define AV_MAX_TENANTS        16u
@@ -95,7 +95,8 @@ typedef enum {
     AV_ERR_OVERFLOW           = -19,
     AV_ERR_AUDIT_TAMPERED     = -20,
     AV_ERR_ALREADY_EXISTS     = -21,
-    AV_ERR_CONTRACT_MISMATCH  = -22
+    AV_ERR_CONTRACT_MISMATCH  = -22,
+    AV_ERR_BRIDGE_FAILED      = -23
 } AvStatus;
 
 /* Multi-tier isolation hierarchy */
@@ -314,6 +315,7 @@ typedef struct {
 typedef struct {
     bool                 valid;
     uint8_t              tenant_id;
+    StellaV5Contract     contract;
     AlkahestSealedCode   sealed;
     StellaV5VerifyResult vres;
     AvReceipt            receipt;
@@ -353,12 +355,23 @@ typedef struct {
 typedef struct __attribute__((aligned(64))) {
     bool             active;
     uint8_t          tenant_id;
+    int32_t          pku_key; /* Linux MPK pkey [1..15] when HW PKU active, else -1 */
     uint32_t         virtual_pid;
     _Atomic uint64_t rights_mask;
     AvFaultFuse      fuse;
     _Atomic uint64_t dissolved_syscalls;
     char             name[32];
 } AvTenant;
+
+/* SEC-41: Safe pinned memory voucher lease token (blocks concurrent munmap UAF) */
+typedef struct {
+    uint8_t  active;
+    uint8_t  tenant_id;
+    uint8_t  voucher_id;
+    uint8_t  _pad0;
+    uint16_t generation;
+    uint16_t _pad1;
+} AvVoucherPin;
 
 /* Live OS Memory Footprint & Residency Audit Record (/proc/self/status) */
 typedef struct {
@@ -385,7 +398,7 @@ typedef struct {
     bool     leak_detected;  /* true iff |t| > 4.5 (standard Dudect threshold) */
 } AvDudectResult;
 
-/* Top-level AUFHEBER-VISOR v4 instance */
+/* Top-level AUFHEBER-VISOR v4.1 instance */
 typedef struct {
     pthread_mutex_t       ctrl_lock;
     bool                  ctrl_lock_inited;
@@ -395,6 +408,8 @@ typedef struct {
     bool                  crypto_selftest_ok;
     uint8_t               ed25519_seed[32];
     uint8_t               ed25519_pk[32];
+    _Atomic uint32_t      pku_active_keys_mask; /* Bit k set iff an active tenant owns pkey k */
+    _Atomic uint64_t      mseal_vmas_retained;  /* Sealed RX VMAs intentionally kept by mseal(2) */
     AvTenant              tenants[AV_MAX_TENANTS];
     AvVoucher             vouchers[AV_MAX_VOUCHERS];
     AvCapSlot             caps[AV_MAX_CAPS];
@@ -426,6 +441,7 @@ AV_API uint32_t     av_visor_abi_version(void);
 /* Hardware isolation & TIER2/TIER3 self-verification */
 AV_API AvHwIsoProbe av_probe_hw_isolation(void);
 AV_API bool         av_verify_tier2_mmu_fault(AvVisor *v, uint8_t tenant_id);
+AV_API bool         av_verify_tier3_pku_fault(AvVisor *v, uint8_t tenant_a, uint8_t tenant_b);
 AV_API uint64_t     av_pku_wrpkru_gate(uint64_t (*fn)(uint64_t), uint64_t arg,
                                        uint32_t tenant_pkru_mask, uint32_t host_pkru_restore);
 
@@ -444,8 +460,10 @@ AV_API AvStatus av_voucher_read(AvVisor *v, uint8_t caller_tenant, AvVoucherHand
                                 void *dst, uint32_t nbytes);
 AV_API AvStatus av_voucher_write(AvVisor *v, uint8_t caller_tenant, AvVoucherHandle handle,
                                  const void *src, uint32_t nbytes);
-AV_API AvStatus av_voucher_get_ptr(AvVisor *v, uint8_t caller_tenant, AvVoucherHandle handle,
-                                   uint32_t nbytes, uint64_t req_rights, void **out_ptr);
+AV_API AvStatus av_voucher_pin(AvVisor *v, uint8_t caller_tenant, AvVoucherHandle handle,
+                               uint32_t nbytes, uint64_t req_rights,
+                               void **out_ptr, AvVoucherPin *out_pin);
+AV_API AvStatus av_voucher_unpin_handle(AvVisor *v, AvVoucherPin *pin);
 
 /* Seal-Before-Verify Stella v5 Admission + Visor Bridges + Ed25519 Verification Receipts */
 AV_API void        av_stella_default_contract(StellaV5Contract *out_ct);
@@ -497,6 +515,7 @@ AV_API AvDudectResult av_dudect_audit_leaky_control(uint32_t samples_per_class);
 AV_API AvDudectResult av_dudect_audit_receipt(const AvVisor *v, const AvReceipt *r,
                                               const uint8_t *code, uint32_t code_len,
                                               uint32_t samples_per_class);
+AV_API AvDudectResult av_dudect_audit_ed25519_sign(const AvVisor *v, uint32_t samples_per_class);
 
 /* Live OS Memory Footprint & Residency Audit */
 AV_API AvMemoryAudit  av_audit_memory_footprint(void);

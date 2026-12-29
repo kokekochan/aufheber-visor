@@ -1,10 +1,10 @@
-/* aufheber_visor_bench.c — AUFHEBER-VISOR v4.0.0
+/* aufheber_visor_bench.c — AUFHEBER-VISOR v4.1.0
  * Hardened Verification, Constant-Time Timing Audit, Concurrency & Microbenchmark Suite
  *
  * Compiles cleanly with: gcc -std=c11 -O3 -Wall -Wextra -Werror -Wformat=2 -Wshadow
  * Executes:
- *   1. 48-Vector Adversarial Security & Concurrency Regression Suite (RT-01..RT-48)
- *   2. Constant-Time Timing Audit: RDTSCP Dudect Welch t-test (Leaky Control vs av_ct_eq vs Ed25519)
+ *   1. 56-Vector Adversarial Security & Concurrency Regression Suite (RT-01..RT-56)
+ *   2. Constant-Time Timing Audit: RDTSCP Dudect Welch t-test (Leaky Control vs av_ct_eq vs Ed25519 Verify & Secret-Key Sign)
  *   3. DAD Clickless Unimodular Live Swaps (10,000 sequential + 100/100 glitch control)
  *   4. 4-Thread Concurrent Contention Stress (3 exec workers + 1 live swapper = 150,000 ops, 0 drift)
  *   5. Picosecond-Precision Head-to-Head Microbenchmarks (Single + SQE/CQE Batch Ring + Fused VFS)
@@ -12,6 +12,7 @@
  */
 #define _GNU_SOURCE
 #include "aufheber_visor.h"
+#include "crypto_ed25519.h"
 
 #include <errno.h>
 #include <fcntl.h>
@@ -19,6 +20,7 @@
 #include <math.h>
 #include <pthread.h>
 #include <stdatomic.h>
+#include <stddef.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -107,6 +109,18 @@ static const uint8_t STUB_TAU_BA[] = {
     0xc3
 };
 
+/* SEC-39: Valid bridge stub that mutates slice[0][0] then traps with SOL_V5_ERR_FUEL (9) */
+static const uint8_t STUB_TAU_FAULT_ROLLBACK[] = {
+    0x4c, 0x8b, 0x9f, 0xa0, 0x00, 0x00, 0x00, /* mov r11, [rdi + 0xa0] (slices[0].data) */
+    0x45, 0x31, 0xd2,                         /* xor r10d, r10d */
+    0x49, 0x83, 0xe2, 0x00,                   /* and r10, 0 */
+    0x4b, 0x8b, 0x04, 0xd3,                   /* mov rax, [r11 + r10*8] */
+    0x48, 0x01, 0xc0,                         /* add rax, rax (corrupts slice[0][0]) */
+    0x4b, 0x89, 0x04, 0xd3,                   /* mov [r11 + r10*8], rax */
+    0x48, 0xc7, 0x07, 0x09, 0x00, 0x00, 0x00, /* mov qword ptr [rdi], 9 (SOL_V5_ERR_FUEL) */
+    0xc3
+};
+
 static const uint8_t STUB_FUEL_SUM[] = {
     0x41, 0x57,
     0x49, 0x89, 0xf7,
@@ -139,6 +153,18 @@ static const uint8_t ATK_INF_LOOP[]      = { 0xeb, 0xfe, 0xc3 };
 static const uint8_t ATK_CALLEE_CLOB[]   = { 0x48, 0x31, 0xdb, 0xc3 };
 static const uint8_t ATK_IDIV64_DOS[]    = { 0x48, 0xf7, 0xf9, 0xc3 }; /* idiv rcx (#DE DoS) */
 static const uint8_t ATK_IDIV32_DOS[]    = { 0xf7, 0xf9, 0xc3 };       /* idiv ecx (#DE DoS) */
+/* SEC-42: Direct and transitive host ASLR pointer exfiltration via env->out */
+static const uint8_t ATK_PTR_LEAK_DIRECT[] = {
+    0x4c, 0x8b, 0x9f, 0xa0, 0x00, 0x00, 0x00, /* mov r11, [rdi + 0xa0] (slices[0].data) */
+    0x4c, 0x89, 0x5f, 0x08,                   /* mov [rdi + 8], r11 (leak to env->out!) */
+    0xc3
+};
+static const uint8_t ATK_PTR_LEAK_TRANS[] = {
+    0x4c, 0x8b, 0x9f, 0xa0, 0x00, 0x00, 0x00, /* mov r11, [rdi + 0xa0] */
+    0x4c, 0x89, 0xd8,                         /* mov rax, r11 (taint propagation) */
+    0x48, 0x89, 0x47, 0x08,                   /* mov [rdi + 8], rax (leak to env->out!) */
+    0xc3
+};
 
 static int cmp_u64(const void *a, const void *b) {
     uint64_t va = *(const uint64_t *)a;
@@ -422,6 +448,25 @@ static void *rt47_cons_worker(void *arg) {
     return NULL;
 }
 
+/* RT-53 (SEC-41): Verify av_voucher_free() blocks until active AvVoucherPin is released */
+typedef struct {
+    AvVisor          *visor;
+    uint8_t           tid;
+    AvVoucherHandle   vh;
+    _Atomic int       started;
+    _Atomic int       free_done;
+    _Atomic int       free_status;
+} Rt53PinFreeCtx;
+
+static void *rt53_free_worker(void *arg) {
+    Rt53PinFreeCtx *c = (Rt53PinFreeCtx *)arg;
+    atomic_store_explicit(&c->started, 1, memory_order_release);
+    AvStatus st = av_voucher_free(c->visor, c->tid, c->vh);
+    atomic_store_explicit(&c->free_status, (int)st, memory_order_release);
+    atomic_store_explicit(&c->free_done, 1, memory_order_release);
+    return NULL;
+}
+
 static void print_stat_json(FILE *jf, const char *name, LatencyStats st, size_t batch, bool comma) {
     if (batch > 0) {
         fprintf(jf, "    \"%s\": {\"n\": %zu, \"batch\": %zu, \"mean\": %.3f, \"p50\": %.3f, \"p95\": %.3f, \"p99\": %.3f}%s\n",
@@ -468,15 +513,16 @@ int main(int argc, char **argv) {
             ? "DEV_GVISOR_NON_ADJUDICATING"
             : "BARE_METAL_ADJUDICATED";
 
-    printf("=== AUFHEBER-VISOR v4.0.0 Verification & Benchmark Suite ===\n");
+    printf("=== AUFHEBER-VISOR v4.1.0 Verification & Benchmark Suite ===\n");
     printf("ABI Version: 0x%06x | Host Kernel: %s %s (%s)\n",
            av_visor_abi_version(), un.sysname, un.release, un.machine);
     printf("Posture Tag: %s | Epistemic: %s\n", v->posture.posture_tag, epistemic_tag);
-    printf("Kernel Seals: 0x%02x | MFD_EXEC=%d | mseal=%d (errno=%d) | MDWE=%d (errno=%d)\n",
+    printf("Kernel Seals: 0x%02x | MFD_EXEC=%d | mseal=%d (errno=%d) | MDWE=%d (errno=%d, in_proc=%d)\n",
            v->posture.observed_seals_hex,
            v->posture.mfd_exec_flag_supported ? 1 : 0,
            v->posture.mseal_supported ? 1 : 0, v->posture.mseal_errno,
-           v->posture.mdwe_supported ? 1 : 0, v->posture.mdwe_errno);
+           v->posture.mdwe_supported ? 1 : 0, v->posture.mdwe_errno,
+           v->posture.mdwe_enforced_in_process ? 1 : 0);
     printf("HW Isolation Probe: %s | PKU=%d OSPKE=%d SHA_NI=%d AVX2=%d RDTSCP=%d\n",
            v->hw_iso.status_tag,
            v->hw_iso.cpuid_pku ? 1 : 0, v->hw_iso.cpuid_ospke ? 1 : 0,
@@ -512,9 +558,9 @@ int main(int argc, char **argv) {
     ct_stateless.n_dicts = 0;
 
     /* =====================================================================
-     * PART 1: 48-Vector Adversarial Security & Concurrency Regression Suite
+     * PART 1: 56-Vector Adversarial Security & Concurrency Regression Suite
      * ===================================================================== */
-    enum { N_RT = 48 };
+    enum { N_RT = 56 };
     int rt_pass[N_RT] = {0};
     const char *rt_names[N_RT] = {
         "RT-01_raw_syscall_0F05",
@@ -564,7 +610,15 @@ int main(int argc, char **argv) {
         "RT-45_sec35_cross_thread_quarantine_mid_batch",
         "RT-46_sec25_concurrent_voucher_alloc_read_free_race",
         "RT-47_sec30_multithread_same_tenant_pipe_mpmc",
-        "RT-48_sec26_concurrent_exec_swap_quarantine_race"
+        "RT-48_sec26_concurrent_exec_swap_quarantine_race",
+        "RT-49_sec37_dict_slot_mask_and_cap_bounds",
+        "RT-50_sec38_pku_tenant_lifecycle_and_tier3_probe",
+        "RT-51_sec39_dad_bridge_contract_and_rollback",
+        "RT-52_sec40_voucher_rights_ceiling_enforced",
+        "RT-53_sec41_pinned_voucher_blocks_free_and_no_double_unpin",
+        "RT-54_sec42_host_aslr_ptr_leak_rejected",
+        "RT-55_sec46_ed25519_small_order_and_sign_dudect",
+        "RT-56_sec47_saturating_fuse_uint32_max_no_wrap"
     };
 
     SolV5CapEnv env_rt;
@@ -579,15 +633,16 @@ int main(int argc, char **argv) {
     rt_pass[5] = (av_cap_admit_build(v, tid_rt, 10, 0, "atk_inf", ATK_INF_LOOP, sizeof(ATK_INF_LOOP), &ct_stateless, &env_rt, &vres, NULL) == AV_ERR_STELLA_REJECT && vres.err == V5_ERR_FUEL_MISSING);
     rt_pass[6] = (av_cap_admit_build(v, tid_rt, 10, 0, "atk_clb", ATK_CALLEE_CLOB, sizeof(ATK_CALLEE_CLOB), &ct_stateless, &env_rt, &vres, NULL) == AV_ERR_STELLA_REJECT && vres.err == V5_ERR_CALLEE_SAVED_CLOBBER);
 
-    /* Voucher setup */
+    /* Voucher setup (SEC-41: pinned lease tokens instead of unpinned raw pointers) */
     AvVoucherHandle vh_rw = 0, vh_ro = 0, vh_dad_state = 0, vh_beta_state = 0;
     av_voucher_alloc(v, tid_a, "alpha_rw_64", 64, AV_RIGHT_READ | AV_RIGHT_WRITE, &vh_rw);
     av_voucher_alloc(v, tid_a, "alpha_ro_64", 64, AV_RIGHT_READ, &vh_ro);
     av_voucher_alloc(v, tid_a, "dad_state_voucher", 16, AV_RIGHT_READ | AV_RIGHT_WRITE, &vh_dad_state);
     av_voucher_alloc(v, tid_b, "beta_state_voucher", 16, AV_RIGHT_READ | AV_RIGHT_WRITE, &vh_beta_state);
     void *dad_state_ptr = NULL, *beta_state_ptr = NULL;
-    av_voucher_get_ptr(v, tid_a, vh_dad_state, 16, AV_RIGHT_READ | AV_RIGHT_WRITE, &dad_state_ptr);
-    av_voucher_get_ptr(v, tid_b, vh_beta_state, 16, AV_RIGHT_READ | AV_RIGHT_WRITE, &beta_state_ptr);
+    AvVoucherPin pin_dad, pin_beta;
+    av_voucher_pin(v, tid_a, vh_dad_state, 16, AV_RIGHT_READ | AV_RIGHT_WRITE, &dad_state_ptr, &pin_dad);
+    av_voucher_pin(v, tid_b, vh_beta_state, 16, AV_RIGHT_READ | AV_RIGHT_WRITE, &beta_state_ptr, &pin_beta);
     int64_t *dad_regs = (int64_t *)dad_state_ptr;
     uint8_t buf[128] = {0};
 
@@ -619,6 +674,8 @@ int main(int argc, char **argv) {
     if (st_a != AV_OK || st_b != AV_OK || st_f != AV_OK || st_tab != AV_OK || st_tba != AV_OK) {
         fprintf(stderr, "FATAL: legitimate admission failed (A=%d, B=%d, F=%d, TAB=%d, TBA=%d)\n",
                 st_a, st_b, st_f, st_tab, st_tba);
+        av_voucher_unpin_handle(v, &pin_dad);
+        av_voucher_unpin_handle(v, &pin_beta);
         av_visor_destroy(v); free(visor_ptr);
         return 2;
     }
@@ -694,7 +751,8 @@ int main(int argc, char **argv) {
     rt_pass[21] = (s_bad_br == AV_ERR_INVALID_ARG);
 
     void *tamper_ptr = NULL;
-    AvStatus s_ring_tamp = av_voucher_get_ptr(v, tid_b, v->pipes[pipe_rt].ring_voucher, 16, AV_RIGHT_WRITE, &tamper_ptr);
+    AvVoucherPin tamper_pin;
+    AvStatus s_ring_tamp = av_voucher_pin(v, tid_b, v->pipes[pipe_rt].ring_voucher, 16, AV_RIGHT_WRITE, &tamper_ptr, &tamper_pin);
     AvVoucherHandle vh_b_io = 0;
     av_voucher_alloc(v, tid_b, "beta_io", 64, AV_RIGHT_READ | AV_RIGHT_WRITE, &vh_b_io);
     av_voucher_write(v, tid_b, vh_b_io, "VISOR_V4_OK!", 12);
@@ -720,9 +778,10 @@ int main(int argc, char **argv) {
     ct_pad2.n_slices = 1; ct_pad2.n_dicts = 0; ct_pad2.slice_is_ro[0] = 0; ct_pad2.slice_elem_size[0] = 8; ct_pad2.slice_cap_bytes[0] = 16;
     uint8_t *p1 = (uint8_t *)&ct_pad1;
     uint8_t *p2 = (uint8_t *)&ct_pad2;
-    if (sizeof(StellaV5Contract) > 171u) {
-        memset(p1 + 171u, 0xAA, sizeof(StellaV5Contract) - 171u);
-        memset(p2 + 171u, 0x55, sizeof(StellaV5Contract) - 171u);
+    size_t pad_off = offsetof(StellaV5Contract, decode_only_mode) + 1u;
+    if (sizeof(StellaV5Contract) > pad_off) {
+        memset(p1 + pad_off, 0xAA, sizeof(StellaV5Contract) - pad_off);
+        memset(p2 + pad_off, 0x55, sizeof(StellaV5Contract) - pad_off);
     }
     AvReceipt r_pad1, r_pad2;
     AvStatus sp1 = av_cap_admit_build(v, tid_a, 8, 0, "pad1", STUB_SVC_BUILD_A, sizeof(STUB_SVC_BUILD_A), &ct_pad1, &env_dad, NULL, &r_pad1);
@@ -900,7 +959,8 @@ int main(int argc, char **argv) {
     AvVoucherHandle vh_s36 = 0;
     av_voucher_alloc(v, tid_a, "s36_state", 16, AV_RIGHT_READ | AV_RIGHT_WRITE, &vh_s36);
     void *s36_ptr = NULL;
-    av_voucher_get_ptr(v, tid_a, vh_s36, 16, AV_RIGHT_READ | AV_RIGHT_WRITE, &s36_ptr);
+    AvVoucherPin pin_s36;
+    av_voucher_pin(v, tid_a, vh_s36, 16, AV_RIGHT_READ | AV_RIGHT_WRITE, &s36_ptr, &pin_s36);
     SolV5CapEnv env_s36;
     memset(&env_s36, 0, sizeof(env_s36));
     env_s36.slices[0].data = s36_ptr; env_s36.slices[0].len = 2;
@@ -1018,7 +1078,8 @@ int main(int argc, char **argv) {
     AvVoucherHandle vh_q4 = 0;
     av_voucher_alloc(v, tid_q4, "q4_state", 16, AV_RIGHT_READ | AV_RIGHT_WRITE, &vh_q4);
     void *q4_ptr = NULL;
-    av_voucher_get_ptr(v, tid_q4, vh_q4, 16, AV_RIGHT_READ | AV_RIGHT_WRITE, &q4_ptr);
+    AvVoucherPin pin_q4;
+    av_voucher_pin(v, tid_q4, vh_q4, 16, AV_RIGHT_READ | AV_RIGHT_WRITE, &q4_ptr, &pin_q4);
     SolV5CapEnv env_q4;
     memset(&env_q4, 0, sizeof(env_q4));
     env_q4.slices[0].data = q4_ptr; env_q4.slices[0].len = 2;
@@ -1048,6 +1109,151 @@ int main(int argc, char **argv) {
                    s_q4_ex == AV_ERR_QUARANTINED &&
                    s_q4_sw == AV_ERR_QUARANTINED);
 
+    /* =====================================================================
+     * NEW v4.1.0 WATERPROOFING REGRESSION VECTORS (RT-49..RT-56, SEC-37..47)
+     * ===================================================================== */
+
+    /* RT-49 (SEC-37): Dictionary slot_mask == UINT64_MAX wrap & slot_cap mismatch rejected; valid accepted */
+    int32_t dict_slots[4] = {-1, -1, -1, -1};
+    SolV5DictEntry dict_entries[4];
+    memset(dict_entries, 0, sizeof(dict_entries));
+    StellaV5Contract ct_dict = ct_stateless;
+    ct_dict.n_dicts = 1;
+    ct_dict.dict_slot_cap[0] = 4;
+    SolV5CapEnv env_dict_wrap, env_dict_small, env_dict_ok;
+    memset(&env_dict_wrap, 0, sizeof(env_dict_wrap));
+    env_dict_wrap.dicts[0].entries    = dict_entries;
+    env_dict_wrap.dicts[0].slots      = dict_slots;
+    env_dict_wrap.dicts[0].entry_len  = 0;
+    env_dict_wrap.dicts[0].live_count = 0;
+    env_dict_wrap.dicts[0].entry_cap  = 4;
+    env_dict_wrap.dicts[0].slot_mask  = UINT64_MAX; /* wrap attack: UINT64_MAX + 1 == 0 */
+    env_dict_wrap.dicts[0].slot_cap   = 4;
+
+    env_dict_small = env_dict_wrap;
+    env_dict_small.dicts[0].slot_mask = 7; /* mask+1 = 8 > slot_cap = 4 */
+    env_dict_small.dicts[0].slot_cap  = 4;
+
+    env_dict_ok = env_dict_wrap;
+    env_dict_ok.dicts[0].slot_mask = 3;    /* mask+1 = 4 <= slot_cap = 4 */
+    env_dict_ok.dicts[0].slot_cap  = 4;
+
+    AvStatus s_d_wrap  = av_cap_admit_build(v, tid_a, 15, 0, "d_wrap",  STUB_FUEL_SUM, sizeof(STUB_FUEL_SUM), &ct_dict, &env_dict_wrap,  NULL, NULL);
+    AvStatus s_d_small = av_cap_admit_build(v, tid_a, 15, 0, "d_small", STUB_FUEL_SUM, sizeof(STUB_FUEL_SUM), &ct_dict, &env_dict_small, NULL, NULL);
+    AvStatus s_d_ok    = av_cap_admit_build(v, tid_a, 15, 0, "d_ok",    STUB_FUEL_SUM, sizeof(STUB_FUEL_SUM), &ct_dict, &env_dict_ok,    NULL, NULL);
+    rt_pass[48] = (s_d_wrap == AV_ERR_CONTRACT_MISMATCH &&
+                   s_d_small == AV_ERR_CONTRACT_MISMATCH &&
+                   (s_d_ok == AV_OK || s_d_ok == AV_OK_WARM_RECEIPT));
+
+    /* RT-50 (SEC-38): Per-tenant PKU lifecycle & Tier-3 hardware SEGV_PKUERR probe */
+    bool tier3_pku_ok = av_verify_tier3_pku_fault(v, tid_a, tid_b);
+    bool rt50_ok = true;
+    if (v->hw_iso.hw_pku_available) {
+        rt50_ok &= (v->tenants[tid_a].pku_key > 0 && v->tenants[tid_b].pku_key > 0 && tier3_pku_ok);
+    } else {
+        rt50_ok &= (v->tenants[tid_a].pku_key == -1 && !tier3_pku_ok);
+    }
+    rt_pass[49] = rt50_ok ? 1 : 0;
+
+    /* RT-51 (SEC-39): DAD bridge contract mismatch rejected & faulting bridge rolls back slice state atomically */
+    StellaV5Contract ct_2slice = ct;
+    ct_2slice.n_slices = 2;
+    ct_2slice.slice_is_ro[1] = 0;
+    ct_2slice.slice_elem_size[1] = 8;
+    ct_2slice.slice_cap_bytes[1] = 16;
+    AvStatus s_br_2s = av_bridge_admit(v, tid_a, 14, "tau_2slice", STUB_TAU_AB, sizeof(STUB_TAU_AB), &ct_2slice, NULL, NULL);
+    AvStatus s_br_flt = av_bridge_admit(v, tid_a, 15, "tau_fault", STUB_TAU_FAULT_ROLLBACK, sizeof(STUB_TAU_FAULT_ROLLBACK), &ct, NULL, NULL);
+
+    AvVoucherHandle vh_rb = 0;
+    av_voucher_alloc(v, tid_a, "rb_state", 16, AV_RIGHT_READ | AV_RIGHT_WRITE, &vh_rb);
+    void *rb_ptr = NULL;
+    AvVoucherPin pin_rb;
+    av_voucher_pin(v, tid_a, vh_rb, 16, AV_RIGHT_READ | AV_RIGHT_WRITE, &rb_ptr, &pin_rb);
+    int64_t *rb_regs = (int64_t *)rb_ptr;
+    rb_regs[0] = 17; rb_regs[1] = 42;
+    SolV5CapEnv env_rb;
+    memset(&env_rb, 0, sizeof(env_rb));
+    env_rb.slices[0].data = rb_ptr; env_rb.slices[0].len = 2;
+    env_rb.slices[0].cap = 2; env_rb.slices[0].flags = (8ULL << 8);
+    av_cap_admit_build(v, tid_a, 2, 0, "rb_a", STUB_SVC_BUILD_A, sizeof(STUB_SVC_BUILD_A), &ct, &env_rb, NULL, NULL);
+    av_cap_admit_build(v, tid_a, 2, 1, "rb_b", STUB_SVC_BUILD_B, sizeof(STUB_SVC_BUILD_B), &ct, &env_rb, NULL, NULL);
+    uint32_t rb_gen_before = atomic_load(&v->caps[2].generation);
+    AvStatus s_sw_mm = av_cap_live_swap_dad(v, tid_a, 2, 1u, 14u, AV_SWAP_FLAG_NONE, NULL);
+    AvStatus s_sw_rb = av_cap_live_swap_dad(v, tid_a, 2, 1u, 15u, AV_SWAP_FLAG_NONE, NULL);
+    uint32_t rb_idx_after = atomic_load(&v->caps[2].active_build_idx);
+    uint32_t rb_gen_after = atomic_load(&v->caps[2].generation);
+    rt_pass[50] = ((s_br_2s == AV_OK || s_br_2s == AV_OK_WARM_RECEIPT) &&
+                   (s_br_flt == AV_OK || s_br_flt == AV_OK_WARM_RECEIPT) &&
+                   s_sw_mm == AV_ERR_CONTRACT_MISMATCH &&
+                   s_sw_rb == AV_ERR_FUEL_EXHAUSTED &&
+                   rb_idx_after == 0u &&
+                   rb_gen_after == rb_gen_before &&
+                   rb_regs[0] == 17 && rb_regs[1] == 42);
+    av_voucher_unpin_handle(v, &pin_rb);
+
+    /* RT-52 (SEC-40): Voucher rights ceiling enforced (reject rights==0 and escalation above tenant rights) */
+    uint8_t tid_ro = 0;
+    av_tenant_create(v, "tenant_ro_only", AV_RIGHT_READ, 0, &tid_ro);
+    AvVoucherHandle vh_ro_zero = 0, vh_ro_esc = 0, vh_ro_ok = 0;
+    AvStatus s_r0   = av_voucher_alloc(v, tid_ro, "zero_r", 16, 0ULL, &vh_ro_zero);
+    AvStatus s_resc = av_voucher_alloc(v, tid_ro, "esc_r",  16, AV_RIGHT_READ | AV_RIGHT_WRITE, &vh_ro_esc);
+    AvStatus s_rok  = av_voucher_alloc(v, tid_ro, "ok_r",   16, AV_RIGHT_READ, &vh_ro_ok);
+    rt_pass[51] = (s_r0 == AV_ERR_INVALID_ARG && s_resc == AV_ERR_RIGHTS && s_rok == AV_OK);
+
+    /* RT-53 (SEC-41): Pinned voucher lease blocks concurrent free until unpinned; double-unpin fails closed */
+    AvVoucherHandle vh_p53 = 0;
+    av_voucher_alloc(v, tid_a, "pin53_buf", 32, AV_RIGHT_READ | AV_RIGHT_WRITE, &vh_p53);
+    void *p53_ptr = NULL;
+    AvVoucherPin pin_53;
+    AvStatus s_p53 = av_voucher_pin(v, tid_a, vh_p53, 32, AV_RIGHT_READ | AV_RIGHT_WRITE, &p53_ptr, &pin_53);
+    Rt53PinFreeCtx r53 = { .visor = v, .tid = tid_a, .vh = vh_p53, .started = 0, .free_done = 0, .free_status = -99 };
+    pthread_t th_r53;
+    pthread_create(&th_r53, NULL, rt53_free_worker, &r53);
+    while (!atomic_load_explicit(&r53.started, memory_order_acquire)) sched_yield();
+    usleep(3000);
+    int blocked_while_pinned = (atomic_load_explicit(&r53.free_done, memory_order_acquire) == 0);
+    AvStatus s_u53_1 = av_voucher_unpin_handle(v, &pin_53);
+    AvStatus s_u53_2 = av_voucher_unpin_handle(v, &pin_53); /* double-unpin must reject cleanly */
+    pthread_join(th_r53, NULL);
+    rt_pass[52] = (s_p53 == AV_OK && p53_ptr != NULL &&
+                   blocked_while_pinned == 1 &&
+                   s_u53_1 == AV_OK && s_u53_2 == AV_ERR_INVALID_ARG &&
+                   atomic_load(&r53.free_done) == 1 &&
+                   atomic_load(&r53.free_status) == (int)AV_OK);
+
+    /* RT-54 (SEC-42): Host ASLR pointer exfiltration (direct & transitive) rejected with V5_ERR_PTR_LEAK */
+    StellaV5VerifyResult vr_pl1, vr_pl2;
+    AvStatus s_pl1 = av_cap_admit_build(v, tid_a, 3, 0, "atk_pl1", ATK_PTR_LEAK_DIRECT, sizeof(ATK_PTR_LEAK_DIRECT), &ct, &env_dad, &vr_pl1, NULL);
+    AvStatus s_pl2 = av_cap_admit_build(v, tid_a, 3, 0, "atk_pl2", ATK_PTR_LEAK_TRANS,  sizeof(ATK_PTR_LEAK_TRANS),  &ct, &env_dad, &vr_pl2, NULL);
+    rt_pass[53] = (s_pl1 == AV_ERR_STELLA_REJECT && vr_pl1.err == V5_ERR_PTR_LEAK &&
+                   s_pl2 == AV_ERR_STELLA_REJECT && vr_pl2.err == V5_ERR_PTR_LEAK);
+
+    /* RT-55 (SEC-46): Ed25519 small-order torsion rejection + secret-key ns_ed25519_sign Dudect audit */
+    uint8_t pk_id[32] = {0};
+    pk_id[0] = 0x01u; /* Identity point E = (0, 1) */
+    uint8_t sig_id[64] = {0};
+    sig_id[0] = 0x01u; /* R = E, S = 0 */
+    uint8_t sig_ord2[64] = {0};
+    sig_ord2[0] = 0xECu;
+    for (int bi = 1; bi < 31; bi++) sig_ord2[bi] = 0xFFu;
+    sig_ord2[31] = 0x7Fu; /* Order-2 point (0, -1), S = 0 */
+    const uint8_t msg_t55[16] = "SEC46_TORSION_OK";
+    int v_id_rej   = ns_ed25519_verify(msg_t55, sizeof(msg_t55), pk_id, sig_id);
+    int v_ord2_rej = ns_ed25519_verify(msg_t55, sizeof(msg_t55), v->ed25519_pk, sig_ord2);
+    AvDudectResult d_sign = av_dudect_audit_ed25519_sign(v, 300u);
+    rt_pass[54] = (v_id_rej == 0 && v_ord2_rej == 0 && !d_sign.leak_detected);
+
+    /* RT-56 (SEC-47): Tier-0 saturating fault counter at UINT32_MAX never wraps to 0 or untrips */
+    uint8_t tid_sat = 0;
+    av_tenant_create(v, "tenant_sat_fuse", AV_RIGHT_ALL_SANDBOX, 4, &tid_sat);
+    atomic_store_explicit(&v->tenants[tid_sat].fuse.fault_count, UINT32_MAX, memory_order_release);
+    (void)av_cap_admit_build(v, tid_sat, 4, 0, "atk_sat", ATK_SYSCALL, sizeof(ATK_SYSCALL), &ct_stateless, &env_rt, NULL, NULL);
+    uint32_t sat_fc = atomic_load_explicit(&v->tenants[tid_sat].fuse.fault_count, memory_order_acquire);
+    bool sat_tripped = atomic_load_explicit(&v->tenants[tid_sat].fuse.tripped, memory_order_acquire);
+    int64_t sat_pid = 0;
+    AvStatus s_sat_q = av_syscall_dispatch(v, tid_sat, AV_SYS_GETPID, 0, 0, 0, 0, &sat_pid);
+    rt_pass[55] = (sat_fc == UINT32_MAX && sat_tripped && s_sat_q == AV_ERR_QUARANTINED);
+
     int rt_total_pass = 0;
     for (int i = 0; i < N_RT; i++) rt_total_pass += rt_pass[i];
     printf("Adversarial Security & Concurrency Suite: %d / %d PASS\n", rt_total_pass, (int)N_RT);
@@ -1064,6 +1270,9 @@ int main(int argc, char **argv) {
     printf("  Target Ed25519 receipt : meanA=%.1f cyc vs meanB=%.1f cyc | |t|=%.2f | d=%.2f | leak=%s\n",
            d_receipt.mean_class_a_cycles, d_receipt.mean_class_b_cycles, d_receipt.abs_welch_t, d_receipt.cohens_d,
            d_receipt.leak_detected ? "LEAK_FLAGGED" : "NONE_PASS");
+    printf("  Target Ed25519 sign sk : meanA=%.1f cyc vs meanB=%.1f cyc | |t|=%.2f | d=%.2f | leak=%s\n",
+           d_sign.mean_class_a_cycles, d_sign.mean_class_b_cycles, d_sign.abs_welch_t, d_sign.cohens_d,
+           d_sign.leak_detected ? "LEAK_FLAGGED" : "NONE_PASS");
 
     /* =====================================================================
      * PART 2A: DAD Clickless Unimodular Live Swaps (10,000 Sequential)
@@ -1257,7 +1466,8 @@ int main(int argc, char **argv) {
     av_voucher_write(v, tid_a, vh_path, vfs_path, vfs_path_len);
 
     void *rx_vptr = NULL;
-    av_voucher_get_ptr(v, tid_a, vh_rx, 64, AV_RIGHT_READ, &rx_vptr);
+    AvVoucherPin pin_rx;
+    av_voucher_pin(v, tid_a, vh_rx, 64, AV_RIGHT_READ, &rx_vptr, &pin_rx);
     const uint8_t *rx_vbytes = (const uint8_t *)rx_vptr;
 
     AvSqe sqe_pipe[64];
@@ -1380,7 +1590,7 @@ int main(int argc, char **argv) {
     LatencyStats st_av_vfs_fuse = compute_stats_ps(s_av_vfs_fuse, N_VFS_S);
     LatencyStats st_av_vfs_b32  = compute_stats_ps(s_av_vfs_b32, N_VFS_S);
 
-    /* 3D. Cold Spawn vs Cold Admission vs Warm Ed25519 Verification Receipt O(1) Hit */
+    /* 3D. OS fork+exit vs Cold Codelet Admission vs Cached Codelet Re-Admission O(1) Hit */
     const size_t N_FORK = 100;
     uint64_t *s_os_fork = (uint64_t *)calloc(N_FORK, sizeof(uint64_t));
     uint64_t *s_av_cold = (uint64_t *)calloc(N_FORK, sizeof(uint64_t));
@@ -1399,7 +1609,9 @@ int main(int argc, char **argv) {
 
         pthread_mutex_lock(&v->ctrl_lock);
         if (v->builds[5][0].valid) {
-            alkahest_seal_release(&v->builds[5][0].sealed);
+            if (alkahest_seal_release(&v->builds[5][0].sealed) == -EPERM) {
+                atomic_fetch_add_explicit(&v->mseal_vmas_retained, 1ULL, memory_order_relaxed);
+            }
             v->builds[5][0].valid = false;
         }
         v->n_receipts = 0;
@@ -1421,6 +1633,18 @@ int main(int argc, char **argv) {
     LatencyStats st_av_cold = compute_stats_ps(s_av_cold, N_FORK);
     LatencyStats st_av_warm = compute_stats_ps(s_av_warm, N_FORK);
 
+    /* Final end-of-run atomic audit verification snapshot (guarantees retained + dropped == total) */
+    uint32_t audit_events_final = 0;
+    uint8_t audit_head_final[32] = {0};
+    AvStatus s_aud_final = av_audit_chain_verify(v, &audit_events_final, audit_head_final);
+    pthread_mutex_lock(&v->ctrl_lock);
+    uint64_t audit_total_final   = v->audit_total_events;
+    uint64_t audit_dropped_final = atomic_load_explicit(&v->audit_dropped, memory_order_acquire);
+    pthread_mutex_unlock(&v->ctrl_lock);
+    bool audit_accounting_exact = (s_aud_final == AV_OK &&
+                                   ((uint64_t)audit_events_final + audit_dropped_final == audit_total_final));
+    uint64_t mseal_retained = atomic_load_explicit(&v->mseal_vmas_retained, memory_order_acquire);
+
     /* =====================================================================
      * PART 4: Live OS Memory Footprint & Residency Audit
      * ===================================================================== */
@@ -1438,18 +1662,22 @@ int main(int argc, char **argv) {
     double sp_vfs_b32      = (st_av_vfs_b32.p50_ns > 0.0) ? (st_os_vfs.p50_ns / st_av_vfs_b32.p50_ns) : 0.0;
     double sp_warm_vs_fork = (st_av_warm.p50_ns > 0.0) ? (st_os_fork.p50_ns / st_av_warm.p50_ns) : 0.0;
 
-    printf("\n--- Live Head-to-Head Results (v4.0.0, %s) ---\n", epistemic_tag);
-    printf("Syscall getpid  : OS=%.2f ns | AV4 single=%.2f ns (%.1fx) | AV4 batch64=%.2f ns/op (%.1fx vs OS)\n",
+    printf("\n--- Live Head-to-Head Results (v4.1.0, %s) ---\n", epistemic_tag);
+    printf("Syscall getpid  : OS=%.2f ns | AV4.1 single=%.2f ns (%.1fx) | AV4.1 batch64=%.2f ns/op (%.1fx vs OS)\n",
            st_os_pid.p50_ns, st_av_pid.p50_ns, sp_getpid, st_av_pid_b64.p50_ns, sp_getpid_b64);
-    printf("Cap Execution   : AV4 single=%.2f ns | AV4 batch64=%.2f ns/op\n",
+    printf("Cap Execution   : AV4.1 single=%.2f ns | AV4.1 batch64=%.2f ns/op\n",
            st_av_cap.p50_ns, st_av_cap_b64.p50_ns);
-    printf("Pipe 64B RT     : OS=%.2f ns | AV4 single=%.2f ns (%.1fx) | AV4 batch32=%.2f ns/op (%.1fx vs OS)\n",
+    printf("Pipe 64B RT     : OS=%.2f ns | AV4.1 single=%.2f ns (%.1fx) | AV4.1 batch32=%.2f ns/op (%.1fx vs OS)\n",
            st_os_pipe.p50_ns, st_av_pipe.p50_ns, sp_pipe, st_av_pipe_b32.p50_ns, sp_pipe_b32);
-    printf("VFS open+read64 : OS=%.2f ns | AV4 2-op=%.2f ns (%.1fx) | AV4 fused=%.2f ns (%.1fx) | AV4 batch32=%.2f ns/op (%.1fx)\n",
+    printf("VFS open+read64 : OS=%.2f ns | AV4.1 2-op=%.2f ns (%.1fx) | AV4.1 fused=%.2f ns (%.1fx) | AV4.1 batch32=%.2f ns/op (%.1fx)\n",
            st_os_vfs.p50_ns, st_av_vfs.p50_ns, sp_vfs,
            st_av_vfs_fuse.p50_ns, sp_vfs_fuse, st_av_vfs_b32.p50_ns, sp_vfs_b32);
-    printf("Spawn (p50)     : OS fork=%.1f us | AV4 Cold=%.1f us | AV4 Warm O(1)=%.3f us (%.1fx vs fork)\n",
+    printf("Admission (p50) : OS fork=%.1f us | AV4.1 Cold Admit=%.1f us | AV4.1 Cached Re-Admit O(1)=%.3f us (%.1fx vs fork)\n",
            st_os_fork.p50_ns * 1e-3, st_av_cold.p50_ns * 1e-3, st_av_warm.p50_ns * 1e-3, sp_warm_vs_fork);
+    printf("End-of-Run Audit: retained=%u + dropped=%llu == total=%llu (%s) | mseal_vmas_retained=%llu | tier3_pku=%d\n",
+           audit_events_final, (unsigned long long)audit_dropped_final, (unsigned long long)audit_total_final,
+           audit_accounting_exact ? "EXACT_PASS" : "MISMATCH",
+           (unsigned long long)mseal_retained, tier3_pku_ok ? 1 : 0);
     printf("Memory Audit    : Baseline1T=%llu KiB (%.2f MiB) | Post-MT VmRSS=%llu KiB (%.2f MiB) | VmHWM=%llu KiB | ELF=%llu B (%.1f KiB)\n",
            (unsigned long long)mem_single_thread.vm_rss_kib, (double)mem_single_thread.vm_rss_kib / 1024.0,
            (unsigned long long)mem.vm_rss_kib, (double)mem.vm_rss_kib / 1024.0,
@@ -1459,7 +1687,7 @@ int main(int argc, char **argv) {
     FILE *jf = fopen(json_out, "w");
     if (jf) {
         fprintf(jf, "{\n");
-        fprintf(jf, "  \"version\": \"4.0.0\",\n");
+        fprintf(jf, "  \"version\": \"4.1.0\",\n");
         fprintf(jf, "  \"host_kernel\": \"%s %s %s\",\n", un.sysname, un.release, un.machine);
         fprintf(jf, "  \"epistemic_tag\": \"%s\",\n", epistemic_tag);
         fprintf(jf, "  \"posture_tag\": \"%s\",\n", v->posture.posture_tag);
@@ -1469,8 +1697,10 @@ int main(int argc, char **argv) {
         fprintf(jf, "    \"f_seal_exec_supported\": %s,\n", v->posture.f_seal_exec_supported ? "true" : "false");
         fprintf(jf, "    \"mseal_supported\": %s,\n", v->posture.mseal_supported ? "true" : "false");
         fprintf(jf, "    \"mseal_errno\": %d,\n", v->posture.mseal_errno);
+        fprintf(jf, "    \"mseal_vmas_retained\": %llu,\n", (unsigned long long)mseal_retained);
         fprintf(jf, "    \"mdwe_supported\": %s,\n", v->posture.mdwe_supported ? "true" : "false");
         fprintf(jf, "    \"mdwe_errno\": %d,\n", v->posture.mdwe_errno);
+        fprintf(jf, "    \"mdwe_enforced_in_process\": %s,\n", v->posture.mdwe_enforced_in_process ? "true" : "false");
         fprintf(jf, "    \"cpuid_pku\": %s,\n", v->hw_iso.cpuid_pku ? "true" : "false");
         fprintf(jf, "    \"cpuid_ospke\": %s,\n", v->hw_iso.cpuid_ospke ? "true" : "false");
         fprintf(jf, "    \"cpuid_sha_ni\": %s,\n", v->hw_iso.cpuid_sha_ni ? "true" : "false");
@@ -1478,6 +1708,7 @@ int main(int argc, char **argv) {
         fprintf(jf, "    \"cpuid_rdtscp\": %s,\n", v->hw_iso.cpuid_rdtscp ? "true" : "false");
         fprintf(jf, "    \"hw_iso_status\": \"%s\",\n", v->hw_iso.status_tag);
         fprintf(jf, "    \"tier2_mmu_segv_verified\": %s,\n", tier2_mmu_ok ? "true" : "false");
+        fprintf(jf, "    \"tier3_pku_segv_verified\": %s,\n", tier3_pku_ok ? "true" : "false");
         fprintf(jf, "    \"crypto_selftest_ok\": %s\n", v->crypto_selftest_ok ? "true" : "false");
         fprintf(jf, "  },\n");
         fprintf(jf, "  \"redteam\": {\n");
@@ -1492,16 +1723,17 @@ int main(int argc, char **argv) {
         fprintf(jf, "  \"dudect_timing\": {\n");
         print_dudect_json(jf, "leaky_memcmp_control", d_leaky, true);
         print_dudect_json(jf, "av_ct_eq_256b", d_ct, true);
-        print_dudect_json(jf, "av_receipt_verify_ed25519", d_receipt, false);
+        print_dudect_json(jf, "av_receipt_verify_ed25519", d_receipt, true);
+        print_dudect_json(jf, "av_ed25519_sign_secret_key", d_sign, false);
         fprintf(jf, "  },\n");
         fprintf(jf, "  \"audit_chain\": {\n");
-        fprintf(jf, "    \"verified\": %s,\n", (s_aud_post == AV_OK) ? "true" : "false");
-        fprintf(jf, "    \"retained_events\": %u,\n", audit_events_post);
-        fprintf(jf, "    \"total_events\": %llu,\n", (unsigned long long)v->audit_total_events);
-        fprintf(jf, "    \"dropped_events\": %llu,\n", (unsigned long long)audit_dropped_post);
+        fprintf(jf, "    \"verified\": %s,\n", audit_accounting_exact ? "true" : "false");
+        fprintf(jf, "    \"retained_events\": %u,\n", audit_events_final);
+        fprintf(jf, "    \"total_events\": %llu,\n", (unsigned long long)audit_total_final);
+        fprintf(jf, "    \"dropped_events\": %llu,\n", (unsigned long long)audit_dropped_final);
         fprintf(jf, "    \"head_sha256_prefix\": \"%02x%02x%02x%02x%02x%02x%02x%02x\"\n",
-                audit_head_post[0], audit_head_post[1], audit_head_post[2], audit_head_post[3],
-                audit_head_post[4], audit_head_post[5], audit_head_post[6], audit_head_post[7]);
+                audit_head_final[0], audit_head_final[1], audit_head_final[2], audit_head_final[3],
+                audit_head_final[4], audit_head_final[5], audit_head_final[6], audit_head_final[7]);
         fprintf(jf, "  },\n");
         fprintf(jf, "  \"dad_live_swap\": {\n");
         fprintf(jf, "    \"n_swaps\": %zu,\n", N_SWAPS);
@@ -1542,7 +1774,8 @@ int main(int argc, char **argv) {
         print_stat_json(jf, "av_vfs_pread_batch32",st_av_vfs_b32,  32u,        true);
         print_stat_json(jf, "os_fork_exit",        st_os_fork,     0,          true);
         print_stat_json(jf, "av_cold_admit",       st_av_cold,     0,          true);
-        print_stat_json(jf, "av_warm_receipt",     st_av_warm,     0,          false);
+        print_stat_json(jf, "av_warm_receipt",     st_av_warm,     0,          true);
+        print_stat_json(jf, "av_cached_readmit",   st_av_warm,     0,          false);
         fprintf(jf, "  },\n");
         fprintf(jf, "  \"speedups_live_p50\": {\n");
         fprintf(jf, "    \"getpid_vs_os\": %.3f,\n", sp_getpid);
@@ -1552,6 +1785,7 @@ int main(int argc, char **argv) {
         fprintf(jf, "    \"vfs_open_read64_vs_os\": %.3f,\n", sp_vfs);
         fprintf(jf, "    \"vfs_pread_path64_vs_os\": %.3f,\n", sp_vfs_fuse);
         fprintf(jf, "    \"vfs_pread_batch32_vs_os\": %.3f,\n", sp_vfs_b32);
+        fprintf(jf, "    \"cached_readmit_vs_fork\": %.3f,\n", sp_warm_vs_fork);
         fprintf(jf, "    \"warm_receipt_vs_fork\": %.3f\n", sp_warm_vs_fork);
         fprintf(jf, "  },\n");
         fprintf(jf, "  \"memory_footprint\": {\n");
@@ -1570,6 +1804,12 @@ int main(int argc, char **argv) {
         printf("Saved verified telemetry -> %s\n", json_out);
     }
 
+    av_voucher_unpin_handle(v, &pin_rx);
+    av_voucher_unpin_handle(v, &pin_q4);
+    av_voucher_unpin_handle(v, &pin_s36);
+    av_voucher_unpin_handle(v, &pin_beta);
+    av_voucher_unpin_handle(v, &pin_dad);
+
     free(swap_ps); free(s_os_getpid); free(s_av_getpid); free(s_av_pid_b64);
     free(s_av_cap); free(s_av_cap_b64);
     free(s_os_pipe); free(s_av_pipe); free(s_av_pipe_b32);
@@ -1578,6 +1818,6 @@ int main(int argc, char **argv) {
     av_visor_destroy(v);
     free(visor_ptr);
 
-    return (rt_total_pass == N_RT && s_aud_post == AV_OK && dad_mismatches == 0 &&
-            glitch_mismatches == 100 && mt_exact_pass) ? 0 : 10;
+    return (rt_total_pass == N_RT && s_aud_post == AV_OK && audit_accounting_exact &&
+            dad_mismatches == 0 && glitch_mismatches == 100 && mt_exact_pass) ? 0 : 10;
 }

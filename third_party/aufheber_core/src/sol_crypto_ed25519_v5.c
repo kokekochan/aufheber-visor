@@ -843,6 +843,17 @@ void ns_ed25519_sign(const uint8_t *msg, size_t msg_len,
     sol_secure_zero(&R, sizeof(R));
 }
 
+/* Reject 8-torsion small-order points: [8]P == identity (X == 0, Y == Z) iff P has order | 8 */
+static int ge_is_small_order(const ge_p3 *P) {
+    ge_p3 p2, p4, p8;
+    ge_double(&p2, P);
+    ge_double(&p4, &p2);
+    ge_double(&p8, &p4);
+    fe diff_yz;
+    fe_sub(diff_yz, p8.Y, p8.Z);
+    return (!fe_isnonzero(p8.X) && !fe_isnonzero(diff_yz));
+}
+
 int ns_ed25519_verify(const uint8_t *msg, size_t msg_len,
                       const uint8_t pk[32], const uint8_t sig[64]) {
     if (!pk || !sig || (!msg && msg_len > 0)) return 0;
@@ -851,6 +862,7 @@ int ns_ed25519_verify(const uint8_t *msg, size_t msg_len,
     ge_p3 A, R, sB, kA, rhs;
     if (!ge_frombytes(&A, pk))  return 0;
     if (!ge_frombytes(&R, sig)) return 0;
+    if (ge_is_small_order(&A) || ge_is_small_order(&R)) return 0;
 
     ns_sha512_ctx sctx;
     uint8_t khash[64], k[32];

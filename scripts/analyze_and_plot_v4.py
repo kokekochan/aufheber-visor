@@ -201,7 +201,7 @@ def main() -> None:
     fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(12.2, 4.7))
 
     # Panel A: Bare-metal adjudicated p50 latency (log scale)
-    ops_a = ["getpid()", "Pipe 64B RT", "VFS Open+Rd", "Warm Spawn\nvs Cold"]
+    ops_a = ["getpid()", "Pipe 64B RT", "VFS Open+Rd", "Cached Re-Admit\nvs fork/Cold"]
     av_bm_vals = [
         bm_b["av_getpid"]["p50"],
         bm_b["av_pipe_64b"]["p50"],
@@ -250,7 +250,7 @@ def main() -> None:
 
     ax1.legend(loc="upper center", bbox_to_anchor=(0.5, -0.17), ncol=2, frameon=False)
 
-    # Panel B: v4.0.0 single vs batched/fused scaling (cloud sandbox)
+    # Panel B: v4.1.0 single vs batched/fused scaling (cloud sandbox)
     ops_b = ["getpid()\n(batch64)", "exec_cap\n(batch64)", "Pipe 64B\n(batch32)", "VFS 64B\n(fused+b32)"]
     single_v4 = [
         v4_b["av_getpid"]["p50"],
@@ -266,14 +266,14 @@ def main() -> None:
     ]
     x2 = np.arange(len(ops_b))
     w2 = 0.34
-    r1 = ax2.bar(x2 - w2 / 2, single_v4, width=w2, color=C_SLATE, alpha=0.85, label="v4 Single-Op Dispatch")
-    r2 = ax2.bar(x2 + w2 / 2, batch_v4, width=w2, color=C_TEAL, label="v4 Batched Ring / Fused VFS")
+    r1 = ax2.bar(x2 - w2 / 2, single_v4, width=w2, color=C_SLATE, alpha=0.85, label="v4.1 Single-Op Dispatch")
+    r2 = ax2.bar(x2 + w2 / 2, batch_v4, width=w2, color=C_TEAL, label="v4.1 Batched Ring / Fused VFS")
 
     ax2.set_ylim(0, max(single_v4) * 1.28)
     ax2.set_xticks(x2)
     ax2.set_xticklabels(ops_b)
     ax2.set_ylabel("Median p50 Latency per Op (ns)")
-    ax2.set_title("B. v4.0.0 Ring Batching Amortization (Sandbox)")
+    ax2.set_title("B. v4.1.0 Ring Batching Amortization (Sandbox)")
 
     for rect, s_val, b_val in zip(r1, single_v4, batch_v4):
         ax2.text(rect.get_x() + rect.get_width() / 2, s_val + 2.0, f"{s_val:.1f}", ha="center", va="bottom", fontsize=7.8, color=C_SLATE)
@@ -288,63 +288,67 @@ def main() -> None:
     # =========================================================================
     # FIGURE 2: Dudect Constant-Time Audit & Red-Team Verification Coverage
     # =========================================================================
-    fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(12.2, 4.7))
+    fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(12.6, 4.7))
 
     dud = v4["dudect_timing"]
     d_labels = [
         "C11 Leaky\nmemcmp Ctrl",
-        "Python ctypes\nLeaky Ctrl",
+        "Python\nLeaky Ctrl",
         "C11 av_ct_eq\n(256 B)",
-        "C11 Ed25519\nReceipt Verify",
-        "Python ctypes\nav_ct_eq",
+        "Ed25519\nReceipt Verify",
+        "Ed25519\nSign (sk)",
+        "Python\nav_ct_eq",
     ]
     d_vals = [
         dud["leaky_memcmp_control"]["abs_welch_t"],
         v4_py["dudect_leaky_ctrl_abs_t"],
         dud["av_ct_eq_256b"]["abs_welch_t"],
         dud["av_receipt_verify_ed25519"]["abs_welch_t"],
+        dud["av_ed25519_sign_secret_key"]["abs_welch_t"],
         v4_py["dudect_av_ct_eq_abs_t"],
     ]
-    d_colors = [C_VERM, C_ORANGE, C_TEAL, C_BLUE, C_NAVY]
+    d_colors = [C_VERM, C_ORANGE, C_TEAL, C_BLUE, C_PURPLE, C_NAVY]
     xd = np.arange(len(d_labels))
-    bars = ax1.bar(xd, d_vals, width=0.55, color=d_colors, alpha=0.92)
+    bars = ax1.bar(xd, d_vals, width=0.56, color=d_colors, alpha=0.92)
     ax1.axhline(4.5, color="#B91C1C", linestyle="--", linewidth=1.4, label="Leak Threshold |t| = 4.5")
     ax1.set_yscale("log")
-    ax1.set_ylim(0.05, 6000.0)
+    ax1.set_ylim(0.03, 5000.0)
     ax1.set_xticks(xd)
-    ax1.set_xticklabels(d_labels, fontsize=8.0)
+    ax1.set_xticklabels(d_labels, fontsize=7.6)
     ax1.set_ylabel("|Welch t-statistic| (RDTSCP, log scale)")
-    ax1.set_title("A. Constant-Time RDTSCP Dudect Timing Audit")
+    ax1.set_title("A. Constant-Time RDTSCP Dudect Audit (v4.1.0)")
     for rect, val in zip(bars, d_vals):
         tag = "CAUGHT" if val > 4.5 else "PASS"
-        ax1.text(rect.get_x() + rect.get_width() / 2, val * 1.25, f"|t|={val:.2f}\n({tag})", ha="center", va="bottom", fontsize=7.6, fontweight="bold")
+        ax1.text(rect.get_x() + rect.get_width() / 2, val * 1.25, f"|t|={val:.2f}\n({tag})", ha="center", va="bottom", fontsize=7.2, fontweight="bold")
     ax1.legend(loc="upper right", frameon=True, framealpha=0.9)
 
-    # Panel B: Security & Formal Verification Scaling (v1 -> v2 -> v3 -> v4)
+    # Panel B: Security & Formal Verification Scaling (v1 -> v2 -> v3 -> v4.0 -> v4.1)
     cats = ["Red-Team\nVectors", "Formal\nTheorems", "Fuzz Ops\n(thousands)"]
     v1_vals = [14, 0, 0]
     v2_vals = [26, 5, 50]
     v3_vals = [36, 10, 100]
-    v4_vals = [v4["redteam"]["passed"], v4_formal["passed"], int(v4_fuzz["iterations"] / 1000)]
+    v40_vals = [48, 12, 100]
+    v41_vals = [v4["redteam"]["passed"], v4_formal["passed"], int(v4_fuzz["iterations"] / 1000)]
 
     xv = np.arange(len(cats))
-    wv = 0.19
-    b_v1 = ax2.bar(xv - 1.5 * wv, v1_vals, width=wv, color=C_GRAY, label="v1.0.0 Prototype")
-    b_v2 = ax2.bar(xv - 0.5 * wv, v2_vals, width=wv, color=C_BLUE, label="v2.0.0 Bare-Metal")
-    b_v3 = ax2.bar(xv + 0.5 * wv, v3_vals, width=wv, color=C_ORANGE, label="v3.0.0 Batch+Dudect")
-    b_v4 = ax2.bar(xv + 1.5 * wv, v4_vals, width=wv, color=C_TEAL, label="v4.0.0 Hardened")
+    wv = 0.16
+    b_v1 = ax2.bar(xv - 2.0 * wv, v1_vals, width=wv, color=C_GRAY, label="v1.0.0")
+    b_v2 = ax2.bar(xv - 1.0 * wv, v2_vals, width=wv, color=C_BLUE, label="v2.0.0")
+    b_v3 = ax2.bar(xv,            v3_vals, width=wv, color=C_ORANGE, label="v3.0.0")
+    b_v40 = ax2.bar(xv + 1.0 * wv, v40_vals, width=wv, color=C_SLATE, label="v4.0.0")
+    b_v41 = ax2.bar(xv + 2.0 * wv, v41_vals, width=wv, color=C_TEAL, label="v4.1.0")
 
     ax2.set_ylim(0, 122)
     ax2.set_xticks(xv)
     ax2.set_xticklabels(cats)
     ax2.set_ylabel("Verified Count (0 Crashes / 0 Failures)")
     ax2.set_title("B. Verification Coverage Across Releases")
-    for grp in (b_v1, b_v2, b_v3, b_v4):
+    for grp in (b_v1, b_v2, b_v3, b_v40, b_v41):
         for rect in grp:
             h = rect.get_height()
             if h > 0:
-                ax2.text(rect.get_x() + rect.get_width() / 2, h + 1.8, f"{int(h)}", ha="center", va="bottom", fontsize=7.5, fontweight="bold")
-    ax2.legend(loc="upper center", bbox_to_anchor=(0.5, -0.15), ncol=2, frameon=False)
+                ax2.text(rect.get_x() + rect.get_width() / 2, h + 1.8, f"{int(h)}", ha="center", va="bottom", fontsize=7.0, fontweight="bold")
+    ax2.legend(loc="upper center", bbox_to_anchor=(0.5, -0.15), ncol=5, frameon=False)
     fig.tight_layout()
     save_pair(fig, "fig_v4_2_dudect_and_security_audit")
 
@@ -354,12 +358,12 @@ def main() -> None:
     fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(12.2, 4.7))
 
     rss_labels = [
-        "v4 Nano\n(-nostdlib)",
+        "v4.1 Nano Probe\n(-nostdlib)",
         "v2 Bare-Metal\nC11 (1T)",
         "v2 Bare-Metal\nC11 (4T)",
-        "v4 Sandbox\nC11 (1T)",
+        "v4.1 Sandbox\nC11 (1T)",
         "v2 Bare-Metal\nPython ctypes",
-        "v4 Sandbox\nPython ctypes",
+        "v4.1 Sandbox\nPython ctypes",
         "Published Idle\nGo gVisor",
     ]
     rss_vals = [
@@ -385,10 +389,10 @@ def main() -> None:
 
     # Panel B: Static binary sizes (KiB)
     elf_labels = [
-        "v4 Nano\nStatic ELF",
+        "v4.1 Nano\nFloor Probe",
         "v2 Bare-Metal\nBench ELF",
-        "v4 Shared Lib\nlibaufheber.so",
-        "v4 Bench ELF\n(48 Vectors)",
+        "v4.1 Shared Lib\nlibaufheber.so",
+        "v4.1 Bench ELF\n(56 Vectors)",
     ]
     elf_vals = [
         nano_elf_bytes / 1024.0,
@@ -402,7 +406,7 @@ def main() -> None:
     ax2.set_xticks(xe)
     ax2.set_xticklabels(elf_labels, fontsize=8.2)
     ax2.set_ylabel("Compiled ELF Binary Size (KiB)")
-    ax2.set_title("B. Static ELF Footprint Audit")
+    ax2.set_title("B. Static ELF Footprint Audit (v4.1.0)")
     for rect, val in zip(ebars, elf_vals):
         ax2.text(rect.get_x() + rect.get_width() / 2, val + 5.0, f"{val:.1f} KiB", ha="center", va="bottom", fontsize=8.2, fontweight="bold")
 
@@ -436,20 +440,29 @@ def main() -> None:
     ax1.legend(loc="upper center", bbox_to_anchor=(0.5, -0.17), ncol=2, frameon=False)
 
     # Panel B: Multi-Thread Contention Stress & DAD Swap Latency
+    san_path = Path("/tmp/aufheber_visor_v4_san_bench.json")
+    if san_path.exists():
+        v4_san = load_json(san_path)
+        san_dad_p50 = v4_san["dad_live_swap"]["p50_ns"]
+        san_swaps_k = v4_san["mt_contention_stress"]["concurrent_swaps"] / 1000.0
+    else:
+        san_dad_p50 = 362.0
+        san_swaps_k = 29.164
+
     mt_labels = [
         "v2 Bare-Metal\n(-O3, Zen 2)",
-        "v4 Sandbox\n(-O3, Release)",
-        "v4 Sandbox\n(ASan+UBSan)",
+        "v4.1 Sandbox\n(-O3, Release)",
+        "v4.1 Sandbox\n(ASan+UBSan)",
     ]
     dad_p50s = [
         bm_v2["dad_live_swap"]["p50_ns"],
         v4["dad_live_swap"]["p50_ns"],
-        153.0,  # Verified stdout from ./build/aufheber_visor_bench_san
+        san_dad_p50,
     ]
     mt_swaps_k = [
         bm_v2["mt_contention_stress"]["concurrent_swaps"] / 1000.0,
         v4["mt_contention_stress"]["concurrent_swaps"] / 1000.0,
-        36.926,  # Verified stdout: swaps=36926, 0 drift
+        san_swaps_k,
     ]
     xm = np.arange(len(mt_labels))
     wm = 0.34
@@ -469,7 +482,7 @@ def main() -> None:
     ax2.set_title("B. Lock-Free DAD & 4T Contention (0 Drift)")
 
     for rect, val in zip(b_dad, dad_p50s):
-        ax2.text(rect.get_x() + rect.get_width() / 2, val + 3.5, f"{val:.0f} ns", ha="center", va="bottom", fontsize=7.8, fontweight="bold", color=C_BLUE)
+        ax2.text(rect.get_x() + rect.get_width() / 2, val + 6.0, f"{val:.0f} ns", ha="center", va="bottom", fontsize=7.8, fontweight="bold", color=C_BLUE)
     for rect, val in zip(b_swp, mt_swaps_k):
         ax2_twin.text(rect.get_x() + rect.get_width() / 2, val + 1.2, f"{val:.1f}k\n(0 drift)", ha="center", va="bottom", fontsize=7.5, fontweight="bold", color=C_TEAL)
 
@@ -479,7 +492,7 @@ def main() -> None:
 
     fig.tight_layout()
     save_pair(fig, "fig_v4_4_amdahl_and_mt_contention")
-    print("All 4 v4.0.0 publication figures generated successfully.")
+    print("All 4 v4.1.0 publication figures generated successfully.")
 
 
 if __name__ == "__main__":

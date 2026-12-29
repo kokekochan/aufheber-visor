@@ -1,4 +1,4 @@
-# AUFHEBER-VISOR v4.0.0 Hermetic Hardened Makefile
+# AUFHEBER-VISOR v4.1.0 Hermetic Hardened Makefile
 # Zero ../ parent escapes: compiles strictly from local include/, src/, tests/,
 # and vendored third_party/aufheber_core/.
 

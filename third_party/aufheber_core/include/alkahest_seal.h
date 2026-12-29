@@ -32,6 +32,7 @@ typedef struct AlkahestKernelPosture {
     int      observed_seals_hex;       /* Actual F_GET_SEALS bitmask */
     int      mseal_errno;              /* 0 if supported, else errno (e.g., ENOSYS=38 on gVisor) */
     int      mdwe_errno;               /* 0 if supported, else errno */
+    bool     mdwe_enforced_in_process; /* true if PR_SET_MDWE was activated in this process */
     char     posture_tag[64];          /* e.g. STRICT_0x2F_MSEAL_MDWE or DEV_COMPAT_0x2F */
 } AlkahestKernelPosture;
 

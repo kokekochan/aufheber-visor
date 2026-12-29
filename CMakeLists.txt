@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.16)
-project(aufheber_visor VERSION 4.0.0 LANGUAGES C)
+project(aufheber_visor VERSION 4.1.0 LANGUAGES C)
 
 set(CMAKE_C_STANDARD 11)
 set(CMAKE_C_STANDARD_REQUIRED ON)
@@ -60,7 +60,7 @@ if(AV_BUILD_TESTS)
         -fPIE -fstack-protector-strong -D_FORTIFY_SOURCE=2 -Wall -Wextra -Werror -Wformat=2 -Wshadow
     )
     target_link_options(aufheber_visor_bench PRIVATE -pie -Wl,-z,relro -Wl,-z,now -Wl,-z,noexecstack -Wl,--gc-sections)
-    add_test(NAME security48_dudect_dad_mt_bench COMMAND aufheber_visor_bench ${CMAKE_BINARY_DIR}/bench_v4.json)
+    add_test(NAME security56_dudect_dad_mt_bench COMMAND aufheber_visor_bench ${CMAKE_BINARY_DIR}/bench_v4.json)
 
     add_executable(aufheber_visor_fuzz tests/fuzz_visor.c)
     target_compile_definitions(aufheber_visor_fuzz PRIVATE AV_FUZZ_STANDALONE)

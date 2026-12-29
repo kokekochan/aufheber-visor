@@ -1,8 +1,8 @@
-"""aufheber_visor.py — Thin zero-dependency ctypes integration wrapper for libaufheber_visor.so (v4.0.0).
+"""aufheber_visor.py — Thin zero-dependency ctypes integration wrapper for libaufheber_visor.so (v4.1.0).
 
 Memory Footprint Note: Importing CPython adds ~10–20 MiB VmRSS overhead compared to linking
 libaufheber_visor.a directly in native C11/C++/Rust (~2.7–3.5 MiB VmRSS) or running the
-freestanding zero-libc aufheber_visor_nano binary (~1.9 MiB VmRSS, <10 KiB ELF).
+standalone zero-libc aufheber_visor_nano primitive floor probe (~1.9 MiB VmRSS, <10 KiB ELF).
 This wrapper is provided strictly for control-plane orchestration and cross-language integration.
 """
 from __future__ import annotations
@@ -51,11 +51,13 @@ def load_library(path: Path | str = _LIB_PATH) -> ctypes.CDLL:
     lib.av_dudect_audit_ct.argtypes = [ctypes.c_uint32]
     lib.av_dudect_audit_leaky_control.restype = AvDudectResult
     lib.av_dudect_audit_leaky_control.argtypes = [ctypes.c_uint32]
+    lib.av_dudect_audit_ed25519_sign.restype = AvDudectResult
+    lib.av_dudect_audit_ed25519_sign.argtypes = [ctypes.c_void_p, ctypes.c_uint32]
     return lib
 
 
 def audit_python_process_memory() -> dict[str, int | float | bool | str]:
-    """Measure live OS VmRSS and Dudect constant-time audit via libaufheber_visor.so v4.0.0."""
+    """Measure live OS VmRSS and Dudect constant-time audit via libaufheber_visor.so v4.1.0."""
     lib = load_library()
     abi = int(lib.av_visor_abi_version())
     res = lib.av_audit_memory_footprint()

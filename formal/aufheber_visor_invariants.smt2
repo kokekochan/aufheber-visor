@@ -1,6 +1,6 @@
-; AUFHEBER-VISOR v4.0.0 Formal Verification Certificate (QF_BV)
+; AUFHEBER-VISOR v4.1.0 Formal Verification Certificate (QF_BV)
 ; Verify on bare-metal host with: z3 formal/aufheber_visor_invariants.smt2
-; Expected output: twelve consecutive 'unsat' verdicts (zero counterexamples across all bitvectors).
+; Expected output: thirteen consecutive 'unsat' verdicts (zero counterexamples across all bitvectors).
 (set-logic QF_BV)
 
 ; --- Proof 1: Unimodular Bridge Bijectivity (tau_ba(tau_ab(c0, c1)) == (c0, c1) mod 2^64) ---
@@ -61,14 +61,22 @@
 (check-sat)
 (pop)
 
-; --- Proof 5: Tier-0 Fault Circuit Breaker Blast-Radius Monotonicity ---
+; --- Proof 5 (v4.1, SEC-47): Tier-0 Saturating Fault Counter Transition & Trip Monotonicity ---
+; Non-tautological transition proof for av_atomic_sat_inc_u32:
+;   f_next = ite(f == 0xFFFFFFFF, 0xFFFFFFFF, f + 1).
+; Prove: (1) f_next >= f across full BV32 (zero 2^32 wrap to 0), AND
+;        (2) (f >= b_max) => (f_next >= b_max) (once tripped, fault increments can never untrip).
 (push)
 (declare-const faults (_ BitVec 32))
 (declare-const b_max  (_ BitVec 32))
-(declare-const tripped Bool)
 (assert (bvugt b_max (_ bv0 32)))
-(assert (= tripped (bvuge faults b_max)))
-(assert (and (bvuge faults b_max) (not tripped)))
+(define-fun faults_next () (_ BitVec 32)
+  (ite (= faults #xffffffff) #xffffffff (bvadd faults (_ bv1 32))))
+(define-fun tripped_prev () Bool (bvuge faults b_max))
+(define-fun tripped_next () Bool (bvuge faults_next b_max))
+(assert (or
+  (bvult faults_next faults)
+  (and tripped_prev (not tripped_next))))
 (check-sat)
 (pop)
 
@@ -132,14 +140,36 @@
 (check-sat)
 (pop)
 
-; --- Proof 10: Batch Ring Quarantine Monotonicity (No Post-Trip Execution) ---
+; --- Proof 10 (v4.1): Bounded Batch-Ring Loop State Machine Quarantine Monotonicity ---
+; Non-tautological 4-step unrolled loop model of av_syscall_batch (SEC-35):
+;   q0 = pre-entry quarantine state; ext_q_k = async cross-thread quarantine arriving before step k;
+;   trip_k = step k trips fuse locally.
+;   Entry to step k checks q_in_k = q_prev OR ext_q_k; executes iff NOT q_in_k;
+;   after step k: q_after_k = q_in_k OR (exec_k AND trip_k);
+;   unexecuted tail slots receive AV_ERR_QUARANTINED (cqe_q_k = q_in_k).
+; Prove: (1) pre-entry trip (q0) prevents ALL 4 slots from executing and marks all 4 quarantined;
+;        (2) any trip/quarantine at step i in {0,1,2,3} prevents ALL j > i from executing and marks them quarantined.
 (push)
-(declare-const tripped_i Bool)
-(declare-const exec_j Bool)
-(declare-const status_j_quarantined Bool)
-(assert (= exec_j (not tripped_i)))
-(assert (= status_j_quarantined tripped_i))
-(assert (and tripped_i (or exec_j (not status_j_quarantined))))
+(declare-const q0 Bool)
+(declare-const ext0 Bool) (declare-const ext1 Bool) (declare-const ext2 Bool) (declare-const ext3 Bool)
+(declare-const trip0 Bool) (declare-const trip1 Bool) (declare-const trip2 Bool) (declare-const trip3 Bool)
+(define-fun q_in0 () Bool (or q0 ext0))
+(define-fun ex0   () Bool (not q_in0))
+(define-fun q_out0 () Bool (or q_in0 (and ex0 trip0)))
+(define-fun q_in1 () Bool (or q_out0 ext1))
+(define-fun ex1   () Bool (not q_in1))
+(define-fun q_out1 () Bool (or q_in1 (and ex1 trip1)))
+(define-fun q_in2 () Bool (or q_out1 ext2))
+(define-fun ex2   () Bool (not q_in2))
+(define-fun q_out2 () Bool (or q_in2 (and ex2 trip2)))
+(define-fun q_in3 () Bool (or q_out2 ext3))
+(define-fun ex3   () Bool (not q_in3))
+(define-fun q_out3 () Bool (or q_in3 (and ex3 trip3)))
+(assert (or
+  (and q0 (or ex0 ex1 ex2 ex3 (not q_in0) (not q_in1) (not q_in2) (not q_in3)))
+  (and q_out0 (or ex1 ex2 ex3 (not q_in1) (not q_in2) (not q_in3)))
+  (and q_out1 (or ex2 ex3 (not q_in2) (not q_in3)))
+  (and q_out2 (or ex3 (not q_in3)))))
 (check-sat)
 (pop)
 
@@ -161,21 +191,64 @@
 (check-sat)
 (pop)
 
-; --- Proof 12 (v4, SEC-24): Runtime SolV5CapEnv Slice Capacity >= Contract Slice Bound ---
-; Guard: cap <= UINT64_MAX / elem_size, len <= cap, elem_size >= 1, cap * elem_size >= req_bytes.
-; Prove: every index i < len accesses [i*elem_size, (i+1)*elem_size) within cap*elem_size and
-;        the allocated backing region is >= req_bytes with zero 64-bit multiplication wrap.
+; --- Proof 12 (v4.1, SEC-24): Runtime SolV5CapEnv Quantified Slice Indexing & Capacity Safety ---
+; Guard: elem_sz in {1,2,4,8}, cap <= floor(UINT64_MAX / elem_sz), len <= cap, cap*elem_sz >= req_bytes,
+;        and arbitrary element index i < len.
+; Prove: byte interval [i*elem_sz, (i+1)*elem_sz) never wraps BV64, fits strictly within
+;        [0, len*elem_sz] <= [0, cap*elem_sz], and cap*elem_sz >= req_bytes.
 (push)
 (declare-const cap (_ BitVec 64))
 (declare-const len (_ BitVec 64))
 (declare-const elem_sz (_ BitVec 64))
 (declare-const req_bytes (_ BitVec 64))
+(declare-const idx (_ BitVec 64))
 (assert (or (= elem_sz (_ bv1 64)) (= elem_sz (_ bv2 64)) (= elem_sz (_ bv4 64)) (= elem_sz (_ bv8 64))))
 (assert (bvule cap (bvudiv #xffffffffffffffff elem_sz)))
 (assert (bvule len cap))
+(assert (bvult idx len))
 (define-fun cap_bytes () (_ BitVec 64) (bvmul cap elem_sz))
 (define-fun len_bytes () (_ BitVec 64) (bvmul len elem_sz))
+(define-fun byte_lo   () (_ BitVec 64) (bvmul idx elem_sz))
+(define-fun byte_hi   () (_ BitVec 64) (bvmul (bvadd idx (_ bv1 64)) elem_sz))
 (assert (bvuge cap_bytes req_bytes))
-(assert (or (bvugt len_bytes cap_bytes) (bvult cap_bytes req_bytes)))
+(assert (or
+  (bvugt len_bytes cap_bytes)
+  (bvult cap_bytes req_bytes)
+  (bvuge byte_lo byte_hi)
+  (bvugt byte_hi len_bytes)
+  (bvugt byte_hi cap_bytes)))
+(check-sat)
+(pop)
+
+; --- Proof 13 (v4.1, SEC-37): Dictionary slot_mask / slot_cap Non-Overflow & Bounded Probe Safety ---
+; Guard from av_validate_contract_and_env:
+;   slot_mask != UINT64_MAX, slot_cap >= 1, slot_cap <= floor(UINT64_MAX / 4),
+;   (slot_mask + 1) <= slot_cap, slot_cap >= req_slot_cap.
+; Prove for ANY 64-bit hash h:
+;   (1) slot_mask + 1 never wraps to 0;
+;   (2) masked_idx = (h & slot_mask) < slot_cap;
+;   (3) byte offset [(masked_idx * 4), ((masked_idx + 1) * 4)) never wraps BV64 and stays <= slot_cap * 4.
+(push)
+(declare-const slot_mask (_ BitVec 64))
+(declare-const slot_cap  (_ BitVec 64))
+(declare-const req_cap   (_ BitVec 64))
+(declare-const hash_val  (_ BitVec 64))
+(define-fun max64 () (_ BitVec 64) #xffffffffffffffff)
+(define-fun i32_sz () (_ BitVec 64) (_ bv4 64))
+(assert (distinct slot_mask max64))
+(assert (bvuge slot_cap (_ bv1 64)))
+(assert (bvule slot_cap (bvudiv max64 i32_sz)))
+(define-fun mask_span () (_ BitVec 64) (bvadd slot_mask (_ bv1 64)))
+(assert (bvule mask_span slot_cap))
+(assert (bvuge slot_cap req_cap))
+(define-fun masked_idx () (_ BitVec 64) (bvand hash_val slot_mask))
+(define-fun cap_bytes  () (_ BitVec 64) (bvmul slot_cap i32_sz))
+(define-fun off_lo     () (_ BitVec 64) (bvmul masked_idx i32_sz))
+(define-fun off_hi     () (_ BitVec 64) (bvmul (bvadd masked_idx (_ bv1 64)) i32_sz))
+(assert (or
+  (= mask_span (_ bv0 64))
+  (bvuge masked_idx slot_cap)
+  (bvuge off_lo off_hi)
+  (bvugt off_hi cap_bytes)))
 (check-sat)
 (pop)

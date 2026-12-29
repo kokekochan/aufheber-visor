@@ -1,8 +1,8 @@
 {
-  "version": "4.0.0",
+  "version": "4.1.0",
   "verifier": "SymPy_Exact_Symbolic_and_BV_Mirror_of_SMT_LIB2",
-  "passed": 12,
-  "total": 12,
+  "passed": 13,
+  "total": 13,
   "all_proven": true,
   "theorems": [
     {
@@ -35,10 +35,10 @@
     },
     {
       "id": "T5",
-      "theorem": "Tier-0 Fault Circuit Breaker Blast-Radius Monotonicity",
-      "method": "SymPy SAT refutation of negated invariant",
+      "theorem": "Tier-0 Saturating Fault Counter Transition & Trip Monotonicity (SEC-47)",
+      "method": "Exact 2-case BV32 transition proof (f < 2^32-1 vs f == 2^32-1) + boundary verification",
       "proven": true,
-      "detail": "satisfiable(negated) == False (UNSAT)"
+      "detail": "av_atomic_sat_inc_u32 guarantees f_next >= f across [0,2^32-1]; tripped(f) => tripped(f_next)"
     },
     {
       "id": "T6",
@@ -70,10 +70,10 @@
     },
     {
       "id": "T10",
-      "theorem": "Batch Ring Quarantine Monotonicity (No Post-Trip Execution)",
-      "method": "SymPy SAT refutation of negated invariant",
+      "theorem": "Batch-Ring Loop State Machine Quarantine Monotonicity (k=0 Pre-Entry & Mid-Batch)",
+      "method": "SymPy SAT refutation over 4-step unrolled av_syscall_batch state machine (512 states)",
       "proven": true,
-      "detail": "satisfiable(negated) == False (UNSAT)"
+      "detail": "UNSAT across all (q0, ext[0..3], trip[0..3]): pre-entry or step-i trip blocks all j>i"
     },
     {
       "id": "T11",
@@ -84,10 +84,17 @@
     },
     {
       "id": "T12",
-      "theorem": "Runtime SolV5CapEnv Slice Capacity & Non-Wrap Invariant (SEC-24)",
-      "method": "Exact BV64 non-overflow order-preservation proof over elem_sz in {1,2,4,8}",
+      "theorem": "Runtime SolV5CapEnv Quantified Slice Indexing & Capacity Safety (SEC-24)",
+      "method": "Exact BV64 order-preservation proof for arbitrary i < len <= cap <= floor(MAX64/elem_sz)",
       "proven": true,
-      "detail": "len <= cap <= floor((2^64-1)/elem_sz) => len*elem_sz <= cap*elem_sz <= 2^64-1 (zero wrap)"
+      "detail": "For all elem_sz in {1,2,4,8} and i < len <= cap: [i*sz,(i+1)*sz) <= cap*sz <= 2^64-1 (zero wrap)"
+    },
+    {
+      "id": "T13",
+      "theorem": "Dictionary slot_mask & slot_cap Non-Overflow and Bounded Probe Safety (SEC-37)",
+      "method": "Exact BV64 bitwise dominance (h & mask <= mask < mask+1 <= cap <= floor(MAX64/4)) + boundary check",
+      "proven": true,
+      "detail": "slot_mask != 2^64-1 and slot_mask+1 <= slot_cap <= floor(MAX64/4) => (h&mask)*4+4 <= slot_cap*4 <= 2^64-1"
     }
   ]
 }

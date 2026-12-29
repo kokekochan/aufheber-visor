@@ -1,4 +1,4 @@
-/* aufheber_visor.c — AUFHEBER-VISOR v4.0.0 Core Implementation
+/* aufheber_visor.c — AUFHEBER-VISOR v4.1.0 Core Implementation
  * Pure ISO C11 + POSIX mmap/pthread/clock, zero OpenSSL, zero Python, zero Go runtime.
  */
 #define _GNU_SOURCE
@@ -19,24 +19,125 @@
 #include <time.h>
 #include <unistd.h>
 
+#ifndef SYS_pkey_mprotect
+#define SYS_pkey_mprotect 329
+#endif
 #ifndef SYS_pkey_alloc
 #define SYS_pkey_alloc 330
 #endif
 #ifndef SYS_pkey_free
 #define SYS_pkey_free 331
 #endif
+#ifndef SEGV_PKUERR
+#define SEGV_PKUERR 4
+#endif
 
 typedef int64_t (*AvStellaKernelFn)(SolV5CapEnv *env, int64_t fuel_budget);
+
+static bool av_has_ospke_cached(void);
+
+static inline uint32_t av_pkru_read(void) {
+#if defined(__x86_64__)
+    uint32_t pkru = 0u, edx_zero = 0u;
+    __asm__ __volatile__(
+        "xor %%ecx, %%ecx\n\t"
+        "rdpkru\n\t"
+        : "=a"(pkru), "=d"(edx_zero)
+        :
+        : "rcx", "memory"
+    );
+    (void)edx_zero;
+    return pkru;
+#else
+    return 0u;
+#endif
+}
+
+static inline void av_pkru_write(uint32_t pkru) {
+#if defined(__x86_64__)
+    __asm__ __volatile__(
+        "xor %%ecx, %%ecx\n\t"
+        "xor %%edx, %%edx\n\t"
+        "wrpkru\n\t"
+        "lfence\n\t"
+        :
+        : "a"(pkru)
+        : "rcx", "rdx", "memory"
+    );
+#else
+    (void)pkru;
+#endif
+}
+
+static inline bool av_pkru_enter_tenant_voucher(const AvVisor *v, uint8_t tenant_id,
+                                                uint32_t *out_saved) {
+    if (!v || !v->hw_iso.hw_pku_available || tenant_id >= AV_MAX_TENANTS) return false;
+    int32_t pkey = v->tenants[av_nospec_index(tenant_id, AV_MAX_TENANTS)].pku_key;
+    if (pkey < 1 || pkey > 15 || !av_has_ospke_cached()) return false;
+    uint32_t saved = av_pkru_read();
+    uint32_t next = saved & ~(3u << (2u * (uint32_t)pkey));
+    if (next == saved) return false;
+    *out_saved = saved;
+    av_pkru_write(next);
+    return true;
+}
+
+static inline bool av_pkru_enter_guest_codelet(const AvVisor *v, uint8_t tenant_id,
+                                               uint32_t *out_saved) {
+    if (!v || !v->hw_iso.hw_pku_available || tenant_id >= AV_MAX_TENANTS) return false;
+    uint32_t active_mask = atomic_load_explicit(&v->pku_active_keys_mask, memory_order_acquire);
+    uint32_t other_keys = active_mask & ~1u; /* Preserve pkey 0 (host stack/env/code) */
+    int32_t own_pkey = v->tenants[av_nospec_index(tenant_id, AV_MAX_TENANTS)].pku_key;
+    if (own_pkey >= 1 && own_pkey <= 15) {
+        other_keys &= ~(1u << (uint32_t)own_pkey);
+    }
+    if (other_keys == 0u && (own_pkey < 1 || own_pkey > 15)) return false;
+    if (!av_has_ospke_cached()) return false;
+
+    uint32_t saved = av_pkru_read();
+    uint32_t next = saved;
+    if (own_pkey >= 1 && own_pkey <= 15) {
+        next &= ~(3u << (2u * (uint32_t)own_pkey));
+    }
+    for (uint32_t k = 1u; k <= 15u; k++) {
+        if ((other_keys >> k) & 1u) {
+            next |= (3u << (2u * k));
+        }
+    }
+    if (next == saved) return false;
+    *out_saved = saved;
+    av_pkru_write(next);
+    return true;
+}
+
+static inline void av_pkru_exit(bool switched, uint32_t saved) {
+    if (switched) av_pkru_write(saved);
+}
 
 /* Raw Stella-verified x86-64 codelets are page-aligned mmap RX blobs and do not
  * carry Clang's -fsanitize=function -8(%rip) RTTI type header before entry. */
 #if defined(__clang__)
 __attribute__((no_sanitize("function")))
 #endif
-static inline int64_t av_invoke_stella_codelet(AvStellaKernelFn fn,
+static inline int64_t av_invoke_stella_codelet(const AvVisor *v,
+                                               uint8_t caller_tenant,
+                                               AvStellaKernelFn fn,
                                                SolV5CapEnv *env,
                                                int64_t fuel_budget) {
-    return fn(env, fuel_budget);
+    uint32_t saved_pkru = 0u;
+    bool switched = av_pkru_enter_guest_codelet(v, caller_tenant, &saved_pkru);
+    int64_t r = fn(env, fuel_budget);
+    av_pkru_exit(switched, saved_pkru);
+    return r;
+}
+
+/* SEC-44: Track sealed RX VMAs intentionally retained when mseal(2) blocks munmap (-EPERM) */
+static inline void av_release_sealed_code(AvVisor *v, AlkahestSealedCode *sc) {
+    if (!sc) return;
+    int rc = alkahest_seal_release(sc);
+    if (v && rc == -EPERM) {
+        atomic_fetch_add_explicit(&v->mseal_vmas_retained, 1ULL, memory_order_relaxed);
+    }
 }
 
 /* Atomic rw_state bit definitions for AvCapSlot */
@@ -348,6 +449,61 @@ AV_API bool av_verify_tier2_mmu_fault(AvVisor *v, uint8_t tenant_id) {
     return (wr == pid && WIFSIGNALED(st) && WTERMSIG(st) == SIGSEGV);
 }
 
+static void av_tier3_pku_sigsegv_handler(int sig, siginfo_t *si, void *uc) {
+    (void)sig; (void)uc;
+    if (si && si->si_code == SEGV_PKUERR) {
+        _exit(77);
+    }
+    _exit(78);
+}
+
+/* SEC-38: Forked-child live hardware PKU (SEGV_PKUERR) enforcement self-test.
+ * Returns true iff CPU+OS support PKU, both tenants hold distinct hardware pkeys,
+ * and a guest operating under tenant_a's PKRU mask triggers hardware SEGV_PKUERR
+ * when attempting to read a page tagged with tenant_b's pkey. Fails closed (false)
+ * without SIGILL on non-PKU hosts.
+ */
+AV_API bool av_verify_tier3_pku_fault(AvVisor *v, uint8_t tenant_a, uint8_t tenant_b) {
+    if (!v || !v->hw_iso.hw_pku_available || !av_has_ospke_cached()) return false;
+    if (tenant_a >= AV_MAX_TENANTS || tenant_b >= AV_MAX_TENANTS || tenant_a == tenant_b) return false;
+    uint32_t ta_idx = av_nospec_index(tenant_a, AV_MAX_TENANTS);
+    uint32_t tb_idx = av_nospec_index(tenant_b, AV_MAX_TENANTS);
+    if (!v->tenants[ta_idx].active || !v->tenants[tb_idx].active) return false;
+    int32_t pk_b = v->tenants[tb_idx].pku_key;
+    if (pk_b < 1 || pk_b > 15 || pk_b == v->tenants[ta_idx].pku_key) return false;
+
+    pid_t pid = fork();
+    if (pid < 0) return false;
+    if (pid == 0) {
+        long ps_l = sysconf(_SC_PAGESIZE);
+        size_t ps = (ps_l > 0) ? (size_t)ps_l : 4096u;
+        void *page = mmap(NULL, ps, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        if (page == MAP_FAILED) _exit(10);
+        volatile uint8_t *p = (volatile uint8_t *)page;
+        p[0] = 0x5Au;
+        if (syscall(SYS_pkey_mprotect, page, ps, PROT_READ | PROT_WRITE, (long)pk_b) != 0) {
+            _exit(11);
+        }
+        struct sigaction sa;
+        memset(&sa, 0, sizeof(sa));
+        sa.sa_sigaction = av_tier3_pku_sigsegv_handler;
+        sa.sa_flags = SA_SIGINFO;
+        sigemptyset(&sa.sa_mask);
+        (void)sigaction(SIGSEGV, &sa, NULL);
+
+        uint32_t saved_pkru = 0u;
+        (void)av_pkru_enter_guest_codelet(v, tenant_a, &saved_pkru);
+        volatile uint8_t probe = p[0];
+        (void)probe;
+        _exit(12); /* Failed to trap under PKU */
+    }
+
+    int st = 0;
+    pid_t wr;
+    do { wr = waitpid(pid, &st, 0); } while (wr < 0 && errno == EINTR);
+    return (wr == pid && WIFEXITED(st) && WEXITSTATUS(st) == 77);
+}
+
 /* =========================================================================
  * Tamper-Evident SHA-256 Cryptographic Audit Hash Chain
  * ========================================================================= */
@@ -505,6 +661,18 @@ static void av_slot_unlock_shared(AvCapSlot *slot) {
     atomic_fetch_sub_explicit(&slot->rw_state, 1ULL, memory_order_release);
 }
 
+/* SEC-47: Saturating atomic u32 increment (prevents UINT32_MAX -> 0 wraparound) */
+static inline uint32_t av_atomic_sat_inc_u32(_Atomic uint32_t *p) {
+    uint32_t cur = atomic_load_explicit(p, memory_order_relaxed);
+    for (;;) {
+        if (cur == UINT32_MAX) return UINT32_MAX;
+        if (atomic_compare_exchange_weak_explicit(
+                p, &cur, cur + 1u, memory_order_acq_rel, memory_order_relaxed)) {
+            return cur + 1u;
+        }
+    }
+}
+
 /* Tier-0 Atomic Non-Oracle Fault Accounting.
  * INVARIANT: Caller MUST NOT hold v->ctrl_lock or any AvCapSlot lock!
  */
@@ -514,12 +682,12 @@ static void av_fuse_record_fault(AvVisor *v, uint8_t tid, int kind) {
     if (!v->tenants[idx].active) return;
     AvTenant *t = &v->tenants[idx];
     atomic_fetch_add_explicit(&v->total_security_blocks, 1ULL, memory_order_relaxed);
-    uint32_t faults = atomic_fetch_add_explicit(&t->fuse.fault_count, 1u, memory_order_acq_rel) + 1u;
-    if (kind == 1) atomic_fetch_add_explicit(&t->fuse.syscall_escape_blocks, 1u, memory_order_relaxed);
-    else if (kind == 2) atomic_fetch_add_explicit(&t->fuse.oob_blocks, 1u, memory_order_relaxed);
-    else if (kind == 3) atomic_fetch_add_explicit(&t->fuse.stale_gen_blocks, 1u, memory_order_relaxed);
-    else if (kind == 4) atomic_fetch_add_explicit(&t->fuse.cross_tenant_blocks, 1u, memory_order_relaxed);
-    else if (kind == 5) atomic_fetch_add_explicit(&t->fuse.fuel_traps, 1u, memory_order_relaxed);
+    uint32_t faults = av_atomic_sat_inc_u32(&t->fuse.fault_count);
+    if (kind == 1) (void)av_atomic_sat_inc_u32(&t->fuse.syscall_escape_blocks);
+    else if (kind == 2) (void)av_atomic_sat_inc_u32(&t->fuse.oob_blocks);
+    else if (kind == 3) (void)av_atomic_sat_inc_u32(&t->fuse.stale_gen_blocks);
+    else if (kind == 4) (void)av_atomic_sat_inc_u32(&t->fuse.cross_tenant_blocks);
+    else if (kind == 5) (void)av_atomic_sat_inc_u32(&t->fuse.fuel_traps);
 
     if (t->fuse.b_max_faults > 0 && faults >= t->fuse.b_max_faults &&
         !atomic_load_explicit(&t->fuse.tripped, memory_order_acquire)) {
@@ -528,7 +696,7 @@ static void av_fuse_record_fault(AvVisor *v, uint8_t tid, int kind) {
 }
 
 /* =========================================================================
- * SEC-24: Contract & SolV5CapEnv Runtime Capacity Binding Validation
+ * SEC-24 & SEC-37: Contract & SolV5CapEnv Runtime Capacity Binding Validation
  * ========================================================================= */
 static AvStatus av_validate_contract_only(const StellaV5Contract *ct) {
     if (!ct) return AV_ERR_INVALID_ARG;
@@ -539,6 +707,9 @@ static AvStatus av_validate_contract_only(const StellaV5Contract *ct) {
         if (esz != 1u && esz != 2u && esz != 4u && esz != 8u) return AV_ERR_CONTRACT_MISMATCH;
         if (ct->slice_cap_bytes[i] < 0) return AV_ERR_CONTRACT_MISMATCH;
         if (((uint64_t)ct->slice_cap_bytes[i] % (uint64_t)esz) != 0ULL) return AV_ERR_CONTRACT_MISMATCH;
+    }
+    for (uint32_t d = 0; d < ct->n_dicts; d++) {
+        if (ct->dict_slot_cap[d] > UINT64_MAX / sizeof(int32_t)) return AV_ERR_OVERFLOW;
     }
     return AV_OK;
 }
@@ -567,8 +738,14 @@ static AvStatus av_validate_contract_and_env(const StellaV5Contract *ct, const S
         if ((uint64_t)dk->entry_cap > UINT64_MAX / sizeof(SolV5DictEntry)) return AV_ERR_OVERFLOW;
         if (dk->entry_cap > 0 && dk->entries == NULL) return AV_ERR_CONTRACT_MISMATCH;
         if (dk->slots == NULL) return AV_ERR_CONTRACT_MISMATCH;
-        /* slot_mask must be (2^k - 1) so masked indices stay in [0, 2^k - 1] */
+        /* SEC-37: Reject UINT64_MAX wraparound and bind (slot_mask + 1) <= slot_cap */
+        if (dk->slot_mask == UINT64_MAX) return AV_ERR_CONTRACT_MISMATCH;
+        if (dk->slot_cap <= 0) return AV_ERR_CONTRACT_MISMATCH;
+        if ((uint64_t)dk->slot_cap > UINT64_MAX / sizeof(int32_t)) return AV_ERR_OVERFLOW;
+        if ((uint64_t)dk->slot_cap < ct->dict_slot_cap[d]) return AV_ERR_CONTRACT_MISMATCH;
+        /* slot_mask must be (2^k - 1) and (slot_mask + 1) must fit within backing slot_cap */
         if (((dk->slot_mask + 1ULL) & dk->slot_mask) != 0ULL) return AV_ERR_CONTRACT_MISMATCH;
+        if ((dk->slot_mask + 1ULL) > (uint64_t)dk->slot_cap) return AV_ERR_CONTRACT_MISMATCH;
     }
     return AV_OK;
 }
@@ -587,8 +764,19 @@ AV_API AvStatus av_visor_init(AvVisor *v, bool strict_baremetal) {
     for (uint32_t i = 0; i < AV_RECEIPT_BUCKETS; i++) {
         v->receipt_buckets[i] = -1;
     }
+    for (uint32_t i = 0; i < AV_MAX_TENANTS; i++) {
+        v->tenants[i].pku_key = -1;
+    }
     v->strict_baremetal = strict_baremetal;
     v->posture = alkahest_seal_probe_kernel();
+    /* SEC-43: In strict_baremetal mode, activate kernel-enforced PR_SET_MDWE in-process
+     * when supported by the running kernel (still permits sealed memfd RX mappings while
+     * blocking RWX mmap and RW->RX mprotect W^X transitions process-wide). */
+    if (strict_baremetal && v->posture.mdwe_supported) {
+        if (alkahest_seal_enable_mdwe() == 0) {
+            v->posture.mdwe_enforced_in_process = true;
+        }
+    }
     v->hw_iso = av_probe_hw_isolation();
 
     if (ns_crypto_selftest() != 0) {
@@ -614,6 +802,7 @@ AV_API void av_visor_destroy(AvVisor *v) {
     for (uint32_t i = 0; i < AV_MAX_VOUCHERS; i++) {
         uint64_t m = atomic_load_explicit(&v->vouchers[i].meta, memory_order_acquire);
         if ((av_vmeta_active(m) || av_vmeta_draining(m)) && v->vouchers[i].alloc_base) {
+            uint8_t v_tid = av_vmeta_tenant(m);
             atomic_store_explicit(&v->vouchers[i].rights, 0ULL, memory_order_release);
             atomic_store_explicit(&v->vouchers[i].meta, 0ULL, memory_order_release);
             while (atomic_load_explicit(&v->vouchers[i].active_ops, memory_order_acquire) != 0u) {
@@ -622,9 +811,12 @@ AV_API void av_visor_destroy(AvVisor *v) {
             if (v->vouchers[i].payload && v->vouchers[i].payload_len > 0) {
                 size_t ps = av_page_size();
                 size_t payload_bytes = ((size_t)v->vouchers[i].payload_len + ps - 1u) / ps * ps;
+                uint32_t saved_pkru = 0u;
+                bool switched = av_pkru_enter_tenant_voucher(v, v_tid, &saved_pkru);
                 if (mprotect(v->vouchers[i].payload, payload_bytes, PROT_READ | PROT_WRITE) == 0) {
                     av_secure_zero(v->vouchers[i].payload, v->vouchers[i].payload_len);
                 }
+                av_pkru_exit(switched, saved_pkru);
                 (void)madvise(v->vouchers[i].payload, payload_bytes, MADV_DONTNEED);
             }
             munmap(v->vouchers[i].alloc_base, v->vouchers[i].alloc_len);
@@ -635,15 +827,24 @@ AV_API void av_visor_destroy(AvVisor *v) {
     for (uint32_t c = 0; c < AV_MAX_CAPS; c++) {
         for (uint32_t b = 0; b < 2u; b++) {
             if (v->builds[c][b].valid) {
-                alkahest_seal_release(&v->builds[c][b].sealed);
+                av_release_sealed_code(v, &v->builds[c][b].sealed);
                 v->builds[c][b].valid = false;
             }
         }
     }
     for (uint32_t br = 0; br < AV_MAX_BRIDGES; br++) {
         if (v->bridges[br].valid) {
-            alkahest_seal_release(&v->bridges[br].sealed);
+            av_release_sealed_code(v, &v->bridges[br].sealed);
             v->bridges[br].valid = false;
+        }
+    }
+    /* SEC-38: Release per-tenant hardware PKU protection keys after all vouchers are unmapped */
+    for (uint32_t t = 0; t < AV_MAX_TENANTS; t++) {
+        if (v->tenants[t].active && v->tenants[t].pku_key >= 1 && v->tenants[t].pku_key <= 15) {
+            uint32_t pk = (uint32_t)v->tenants[t].pku_key;
+            atomic_fetch_and_explicit(&v->pku_active_keys_mask, ~(1u << pk), memory_order_release);
+            (void)syscall(SYS_pkey_free, (unsigned long)pk);
+            v->tenants[t].pku_key = -1;
         }
     }
     av_secure_zero(v->ed25519_seed, sizeof(v->ed25519_seed));
@@ -667,6 +868,17 @@ AV_API AvStatus av_tenant_create(AvVisor *v, const char *name, uint64_t rights_m
             memset(t, 0, sizeof(*t));
             t->active = true;
             t->tenant_id = i;
+            t->pku_key = -1;
+            /* SEC-38: Allocate a distinct hardware MPK pkey [1..15] when HW PKU is active */
+            if (v->hw_iso.hw_pku_available) {
+                long pk = syscall(SYS_pkey_alloc, 0UL, 0UL);
+                if (pk >= 1 && pk <= 15) {
+                    t->pku_key = (int32_t)pk;
+                    atomic_fetch_or_explicit(&v->pku_active_keys_mask,
+                                             (1u << (uint32_t)pk),
+                                             memory_order_release);
+                }
+            }
             t->virtual_pid = 1000u + (uint32_t)i;
             atomic_store_explicit(&t->rights_mask, rights_mask, memory_order_release);
             t->fuse.b_max_faults = fuse_b_max;
@@ -728,7 +940,7 @@ AV_API AvStatus av_tenant_quarantine(AvVisor *v, uint8_t tenant_id) {
 }
 
 /* =========================================================================
- * Guard-Paged Atomic Generation-Tagged Memory Vouchers (SEC-25 Pin-Drain)
+ * Guard-Paged Atomic Generation-Tagged Memory Vouchers (SEC-25/38/40/41/45)
  * ========================================================================= */
 static AvStatus av_voucher_alloc_internal(AvVisor *v, uint8_t tenant_id, const char *label,
                                           uint32_t len, uint64_t rights, bool kernel_only,
@@ -739,6 +951,16 @@ static AvStatus av_voucher_alloc_internal(AvVisor *v, uint8_t tenant_id, const c
     if (!v->tenants[tidx].active) return AV_ERR_INVALID_ARG;
     if (atomic_load_explicit(&v->tenants[tidx].fuse.tripped, memory_order_acquire))
         return AV_ERR_QUARANTINED;
+
+    /* SEC-40: Enforce monotone tenant rights ceiling on user voucher allocation */
+    if (!kernel_only) {
+        if (rights == 0ULL) return AV_ERR_INVALID_ARG;
+        uint64_t t_rights = atomic_load_explicit(&v->tenants[tidx].rights_mask, memory_order_acquire);
+        if ((rights & t_rights) != rights) {
+            av_fuse_record_fault(v, tenant_id, 2);
+            return AV_ERR_RIGHTS;
+        }
+    }
 
     size_t ps = av_page_size();
     if ((size_t)len > SIZE_MAX - 3u * ps) return AV_ERR_OVERFLOW;
@@ -756,19 +978,36 @@ static AvStatus av_voucher_alloc_internal(AvVisor *v, uint8_t tenant_id, const c
         return AV_ERR_ALLOC;
     }
     memset(payload, 0, payload_bytes);
-    if (prot != (PROT_READ | PROT_WRITE)) {
+
+    /* SEC-38: Tag user-facing tenant voucher pages with tenant's hardware MPK key when active */
+    int32_t pkey = (!kernel_only && v->hw_iso.hw_pku_available) ? v->tenants[tidx].pku_key : -1;
+    if (pkey >= 1 && pkey <= 15) {
+        if (syscall(SYS_pkey_mprotect, payload, payload_bytes, prot, (long)pkey) != 0) {
+            munmap(base, total_len);
+            return AV_ERR_ALLOC;
+        }
+    } else if (prot != (PROT_READ | PROT_WRITE)) {
         if (mprotect(payload, payload_bytes, prot) != 0) {
             munmap(base, total_len);
             return AV_ERR_ALLOC;
         }
     }
 
-    /* SEC-25: Synchronize slot reservation under ctrl_lock, skipping draining slots */
+    /* SEC-25 & SEC-40: Synchronize slot reservation and re-check tenant rights under ctrl_lock */
     pthread_mutex_lock(&v->ctrl_lock);
     if (atomic_load_explicit(&v->tenants[tidx].fuse.tripped, memory_order_acquire)) {
         pthread_mutex_unlock(&v->ctrl_lock);
         munmap(base, total_len);
         return AV_ERR_QUARANTINED;
+    }
+    if (!kernel_only) {
+        uint64_t t_rights_locked = atomic_load_explicit(&v->tenants[tidx].rights_mask, memory_order_acquire);
+        if ((rights & t_rights_locked) != rights) {
+            pthread_mutex_unlock(&v->ctrl_lock);
+            munmap(base, total_len);
+            av_fuse_record_fault(v, tenant_id, 2);
+            return AV_ERR_RIGHTS;
+        }
     }
     uint8_t slot = 0xFFu;
     for (uint8_t i = 0; i < AV_MAX_VOUCHERS; i++) {
@@ -803,6 +1042,61 @@ static AvStatus av_voucher_alloc_internal(AvVisor *v, uint8_t tenant_id, const c
 
     *out_handle = av_make_handle(tenant_id, slot, gen, 0u);
     return AV_OK;
+}
+
+/* SEC-45: Internal reclamation of kernel_only backing vouchers on pipe/VFS creation error paths */
+static void av_voucher_free_kernel_internal(AvVisor *v, AvVoucherHandle handle) {
+    if (!v || !v->ctrl_lock_inited) return;
+    uint8_t vid  = av_handle_vid(handle);
+    uint16_t gen = av_handle_gen(handle);
+    uint8_t tid  = av_handle_tenant(handle);
+    if (vid >= AV_MAX_VOUCHERS) return;
+    uint32_t vidx = av_nospec_index(vid, AV_MAX_VOUCHERS);
+
+    void *alloc_base = NULL;
+    size_t alloc_len = 0;
+    uint8_t *payload = NULL;
+    uint32_t payload_len = 0;
+    uint16_t ng = 0;
+    bool reclaimed = false;
+
+    pthread_mutex_lock(&v->ctrl_lock);
+    AvVoucher *vd = &v->vouchers[vidx];
+    uint64_t m = atomic_load_explicit(&vd->meta, memory_order_acquire);
+    if (av_vmeta_active(m) && av_vmeta_kernel_only(m) &&
+        av_vmeta_tenant(m) == tid && av_vmeta_gen(m) == gen) {
+        ng = (uint16_t)(gen + 1u);
+        if (ng == 0u) ng = 1u;
+        atomic_store_explicit(&vd->rights, 0ULL, memory_order_release);
+        atomic_store_explicit(&vd->meta, av_vmeta_pack_ex(false, true, true, tid, ng), memory_order_release);
+        alloc_base = vd->alloc_base;
+        alloc_len = vd->alloc_len;
+        payload = vd->payload;
+        payload_len = vd->payload_len;
+        vd->alloc_base = NULL;
+        vd->alloc_len = 0;
+        vd->payload = NULL;
+        vd->payload_len = 0;
+        reclaimed = true;
+    }
+    pthread_mutex_unlock(&v->ctrl_lock);
+    if (!reclaimed) return;
+
+    uint32_t spins = 0u;
+    while (atomic_load_explicit(&vd->active_ops, memory_order_acquire) != 0u) {
+        av_cpu_relax();
+        if ((++spins & 0x3FFu) == 0u) sched_yield();
+    }
+    if (payload && payload_len > 0) {
+        size_t ps = av_page_size();
+        size_t payload_bytes = ((size_t)payload_len + ps - 1u) / ps * ps;
+        if (mprotect(payload, payload_bytes, PROT_READ | PROT_WRITE) == 0) {
+            av_secure_zero(payload, payload_len);
+        }
+        (void)madvise(payload, payload_bytes, MADV_DONTNEED);
+    }
+    if (alloc_base) munmap(alloc_base, alloc_len);
+    atomic_store_explicit(&vd->meta, av_vmeta_pack(false, false, tid, ng), memory_order_release);
 }
 
 AV_API AvStatus av_voucher_alloc(AvVisor *v, uint8_t tenant_id, const char *label,
@@ -922,9 +1216,12 @@ AV_API AvStatus av_voucher_free(AvVisor *v, uint8_t caller_tenant, AvVoucherHand
     if (payload && payload_len > 0) {
         size_t ps = av_page_size();
         size_t payload_bytes = ((size_t)payload_len + ps - 1u) / ps * ps;
+        uint32_t saved_pkru = 0u;
+        bool switched = av_pkru_enter_tenant_voucher(v, caller_tenant, &saved_pkru);
         if (mprotect(payload, payload_bytes, PROT_READ | PROT_WRITE) == 0) {
             av_secure_zero(payload, payload_len);
         }
+        av_pkru_exit(switched, saved_pkru);
         (void)madvise(payload, payload_bytes, MADV_DONTNEED);
     }
     if (alloc_base) {
@@ -1018,13 +1315,43 @@ static AvStatus av_voucher_pin_checked(AvVisor *v, uint8_t caller_tenant, AvVouc
                                allow_kernel_only, out_ptr, out_vd);
 }
 
-AV_API AvStatus av_voucher_get_ptr(AvVisor *v, uint8_t caller_tenant, AvVoucherHandle handle,
-                                   uint32_t nbytes, uint64_t req_rights, void **out_ptr) {
+/* SEC-41: Safe pinned memory voucher lease API (replaces unpinned av_voucher_get_ptr).
+ * Keeps active_ops incremented until av_voucher_unpin_handle() is called, preventing
+ * concurrent av_voucher_free() from unmapping memory under an active caller.
+ */
+AV_API AvStatus av_voucher_pin(AvVisor *v, uint8_t caller_tenant, AvVoucherHandle handle,
+                               uint32_t nbytes, uint64_t req_rights,
+                               void **out_ptr, AvVoucherPin *out_pin) {
+    if (!out_pin) return AV_ERR_INVALID_ARG;
+    memset(out_pin, 0, sizeof(*out_pin));
     AvVoucher *vd = NULL;
     AvStatus st = av_voucher_pin_checked(v, caller_tenant, handle, nbytes, req_rights,
                                          false, out_ptr, &vd);
-    if (st == AV_OK) av_voucher_unpin(vd);
-    return st;
+    if (st != AV_OK) return st;
+    out_pin->active = 1u;
+    out_pin->tenant_id = caller_tenant;
+    out_pin->voucher_id = vd->voucher_id;
+    out_pin->generation = av_handle_gen(handle);
+    return AV_OK;
+}
+
+AV_API AvStatus av_voucher_unpin_handle(AvVisor *v, AvVoucherPin *pin) {
+    if (!v || !pin || pin->active != 1u || pin->voucher_id >= AV_MAX_VOUCHERS) {
+        return AV_ERR_INVALID_ARG;
+    }
+    uint32_t vidx = av_nospec_index(pin->voucher_id, AV_MAX_VOUCHERS);
+    AvVoucher *vd = &v->vouchers[vidx];
+    uint32_t cur = atomic_load_explicit(&vd->active_ops, memory_order_acquire);
+    while (cur > 0u) {
+        if (atomic_compare_exchange_weak_explicit(
+                &vd->active_ops, &cur, cur - 1u,
+                memory_order_release, memory_order_acquire)) {
+            memset(pin, 0, sizeof(*pin));
+            return AV_OK;
+        }
+    }
+    memset(pin, 0, sizeof(*pin));
+    return AV_ERR_INVALID_ARG;
 }
 
 AV_API AvStatus av_voucher_read(AvVisor *v, uint8_t caller_tenant, AvVoucherHandle handle,
@@ -1035,7 +1362,12 @@ AV_API AvStatus av_voucher_read(AvVisor *v, uint8_t caller_tenant, AvVoucherHand
     AvStatus st = av_voucher_pin_checked(v, caller_tenant, handle, nbytes, AV_RIGHT_READ,
                                          false, &ptr, &vd);
     if (st != AV_OK) return st;
-    if (nbytes > 0) memcpy(dst, ptr, nbytes);
+    if (nbytes > 0) {
+        uint32_t saved_pkru = 0u;
+        bool switched = av_pkru_enter_tenant_voucher(v, caller_tenant, &saved_pkru);
+        memcpy(dst, ptr, nbytes);
+        av_pkru_exit(switched, saved_pkru);
+    }
     av_voucher_unpin(vd);
     return AV_OK;
 }
@@ -1048,7 +1380,12 @@ AV_API AvStatus av_voucher_write(AvVisor *v, uint8_t caller_tenant, AvVoucherHan
     AvStatus st = av_voucher_pin_checked(v, caller_tenant, handle, nbytes, AV_RIGHT_WRITE,
                                          false, &ptr, &vd);
     if (st != AV_OK) return st;
-    if (nbytes > 0) memcpy(ptr, src, nbytes);
+    if (nbytes > 0) {
+        uint32_t saved_pkru = 0u;
+        bool switched = av_pkru_enter_tenant_voucher(v, caller_tenant, &saved_pkru);
+        memcpy(ptr, src, nbytes);
+        av_pkru_exit(switched, saved_pkru);
+    }
     av_voucher_unpin(vd);
     return AV_OK;
 }
@@ -1082,16 +1419,21 @@ static int av_stella_verify_cb(const uint8_t *sealed_ro_bytes, uint32_t code_len
     return 0;
 }
 
-/* Canonical padding-free deterministic serialization of StellaV5Contract */
+/* Canonical padding-free deterministic serialization of StellaV5Contract (SEC-37 incl. dict_slot_cap) */
 static void av_hash_contract(const StellaV5Contract *ct, uint8_t out[32]) {
-    static const char DOMAIN_TAG[27] = "AUFHEBER-VISOR-V4-CONTRACT";
-    uint8_t buf[27u + V5_MAX_SLICES + V5_MAX_SLICES + (V5_MAX_SLICES * 8u) + 4u + 4u + 3u];
+    static const char DOMAIN_TAG[28] = "AUFHEBER-VISOR-V41-CONTRACT";
+    uint8_t buf[28u + V5_MAX_SLICES + V5_MAX_SLICES + (V5_MAX_SLICES * 8u) +
+                (V5_MAX_DICTS * 8u) + 4u + 4u + 3u];
     size_t pos = 0;
     memcpy(buf + pos, DOMAIN_TAG, sizeof(DOMAIN_TAG)); pos += sizeof(DOMAIN_TAG);
     memcpy(buf + pos, ct->slice_is_ro, V5_MAX_SLICES); pos += V5_MAX_SLICES;
     memcpy(buf + pos, ct->slice_elem_size, V5_MAX_SLICES); pos += V5_MAX_SLICES;
     for (size_t i = 0; i < V5_MAX_SLICES; i++) {
         av_put_le64(buf + pos, (uint64_t)ct->slice_cap_bytes[i]);
+        pos += 8u;
+    }
+    for (size_t d = 0; d < V5_MAX_DICTS; d++) {
+        av_put_le64(buf + pos, ct->dict_slot_cap[d]);
         pos += 8u;
     }
     av_put_le32(buf + pos, ct->n_slices); pos += 4u;
@@ -1195,7 +1537,7 @@ AV_API AvStatus av_cap_admit_build(AvVisor *v, uint8_t tenant_id, uint32_t cap_i
         return AV_ERR_INVALID_ARG;
     }
 
-    /* SEC-24: Strictly validate contract bounds and runtime SolV5CapEnv backing capacity */
+    /* SEC-24 & SEC-37: Strictly validate contract bounds and runtime SolV5CapEnv backing capacity */
     AvStatus cv_st = av_validate_contract_and_env(contract, state_env);
     if (cv_st != AV_OK) {
         av_fuse_record_fault(v, tenant_id, 2);
@@ -1294,13 +1636,13 @@ AV_API AvStatus av_cap_admit_build(AvVisor *v, uint8_t tenant_id, uint32_t cap_i
     pthread_mutex_lock(&v->ctrl_lock);
     if (atomic_load_explicit(&v->tenants[tidx].fuse.tripped, memory_order_acquire)) {
         pthread_mutex_unlock(&v->ctrl_lock);
-        alkahest_seal_release(&sc);
+        av_release_sealed_code(v, &sc);
         return AV_ERR_QUARANTINED;
     }
     if ((atomic_load_explicit(&slot->in_use, memory_order_acquire) && slot->tenant_id != tenant_id) ||
         (v->builds[cidx][build_idx].valid && v->builds[cidx][build_idx].tenant_id != tenant_id)) {
         pthread_mutex_unlock(&v->ctrl_lock);
-        alkahest_seal_release(&sc);
+        av_release_sealed_code(v, &sc);
         av_fuse_record_fault(v, tenant_id, 4);
         return AV_ERR_TENANT_MISMATCH;
     }
@@ -1357,7 +1699,7 @@ AV_API AvStatus av_cap_admit_build(AvVisor *v, uint8_t tenant_id, uint32_t cap_i
 
     /* Release replaced RX mapping only AFTER slot->entry_rx has been updated & readers drained */
     if (has_old_sealed) {
-        alkahest_seal_release(&old_sealed);
+        av_release_sealed_code(v, &old_sealed);
     }
 
     atomic_fetch_add_explicit(&v->total_cold_admissions, 1ULL, memory_order_relaxed);
@@ -1447,12 +1789,12 @@ AV_API AvStatus av_bridge_admit(AvVisor *v, uint8_t tenant_id, uint32_t bridge_i
     pthread_mutex_lock(&v->ctrl_lock);
     if (atomic_load_explicit(&v->tenants[tidx].fuse.tripped, memory_order_acquire)) {
         pthread_mutex_unlock(&v->ctrl_lock);
-        alkahest_seal_release(&sc);
+        av_release_sealed_code(v, &sc);
         return AV_ERR_QUARANTINED;
     }
     if (v->bridges[bidx].valid && v->bridges[bidx].tenant_id != tenant_id) {
         pthread_mutex_unlock(&v->ctrl_lock);
-        alkahest_seal_release(&sc);
+        av_release_sealed_code(v, &sc);
         av_fuse_record_fault(v, tenant_id, 4);
         return AV_ERR_TENANT_MISMATCH;
     }
@@ -1462,6 +1804,7 @@ AV_API AvStatus av_bridge_admit(AvVisor *v, uint8_t tenant_id, uint32_t bridge_i
     }
     v->bridges[bidx].valid = true;
     v->bridges[bidx].tenant_id = tenant_id;
+    v->bridges[bidx].contract = *contract;
     v->bridges[bidx].sealed = sc;
     v->bridges[bidx].vres = vres;
     v->bridges[bidx].receipt = rec;
@@ -1470,14 +1813,17 @@ AV_API AvStatus av_bridge_admit(AvVisor *v, uint8_t tenant_id, uint32_t bridge_i
     av_audit_append_locked(v, AV_AUDIT_BRIDGE_ADMIT, tenant_id, bridge_id, code_hash);
     pthread_mutex_unlock(&v->ctrl_lock);
 
-    if (has_old) alkahest_seal_release(&old_sealed);
+    if (has_old) av_release_sealed_code(v, &old_sealed);
     if (out_receipt) *out_receipt = rec;
     return AV_OK;
 }
 
 /* =========================================================================
- * DAD Clickless Unimodular Live Service Swap (SEC-26 Synchronized)
+ * DAD Clickless Unimodular Live Service Swap (SEC-26 & SEC-39 Rollback)
  * ========================================================================= */
+#define AV_DAD_STACK_SNAP_BYTES 4096u
+#define AV_DAD_MAX_SNAP_BYTES   65536u
+
 AV_API AvStatus av_cap_live_swap_dad(AvVisor *v, uint8_t caller_tenant, uint32_t cap_id,
                                      uint32_t target_build_idx,
                                      uint32_t bridge_id,
@@ -1525,6 +1871,7 @@ AV_API AvStatus av_cap_live_swap_dad(AvVisor *v, uint8_t caller_tenant, uint32_t
     }
 
     AvStellaKernelFn tau_fn = NULL;
+    const AvAdmittedBridge *br_ptr = NULL;
     if (bridge_id != AV_BRIDGE_NONE) {
         if (bridge_id >= AV_MAX_BRIDGES) {
             pthread_mutex_unlock(&v->ctrl_lock);
@@ -1545,6 +1892,7 @@ AV_API AvStatus av_cap_live_swap_dad(AvVisor *v, uint8_t caller_tenant, uint32_t
             pthread_mutex_unlock(&v->ctrl_lock);
             return AV_ERR_SEAL_FAIL;
         }
+        br_ptr = br;
         tau_fn = (AvStellaKernelFn)br->sealed.rx_addr;
     }
 
@@ -1562,9 +1910,12 @@ AV_API AvStatus av_cap_live_swap_dad(AvVisor *v, uint8_t caller_tenant, uint32_t
         return err_st;
     }
 
-    /* Validate target contract against slot->state_env before running bridge or activating target */
+    /* Validate target contract AND bridge contract against slot->state_env before running bridge */
     AvStatus env_ok = av_validate_contract_and_env(&v->builds[cidx][target_build_idx].contract,
                                                    slot->state_env);
+    if (env_ok == AV_OK && br_ptr != NULL) {
+        env_ok = av_validate_contract_and_env(&br_ptr->contract, slot->state_env);
+    }
     if (env_ok != AV_OK) {
         av_slot_unlock_exclusive(slot, false);
         pthread_mutex_unlock(&v->ctrl_lock);
@@ -1572,8 +1923,76 @@ AV_API AvStatus av_cap_live_swap_dad(AvVisor *v, uint8_t caller_tenant, uint32_t
         return env_ok;
     }
 
+    /* SEC-39: Snapshot writable slice state before running tau_fn; on bridge trap/failure,
+     * roll back slices and abort swap without flipping entry_rx or generation. */
     if (tau_fn != NULL && slot->state_env != NULL) {
-        (void)av_invoke_stella_codelet(tau_fn, slot->state_env, 1024);
+        SolV5CapEnv *env = slot->state_env;
+        const StellaV5Contract *bct = &br_ptr->contract;
+        uint8_t stack_snap[AV_DAD_STACK_SNAP_BYTES];
+        uint8_t *snap_buf = stack_snap;
+        bool snap_heap = false;
+        size_t slice_snap_off[V5_MAX_SLICES];
+        size_t slice_snap_len[V5_MAX_SLICES];
+        int64_t orig_len[V5_MAX_SLICES];
+        size_t total_snap = 0u;
+
+        for (uint32_t i = 0; i < bct->n_slices; i++) {
+            slice_snap_off[i] = 0u;
+            slice_snap_len[i] = 0u;
+            orig_len[i] = env->slices[i].len;
+            if (!bct->slice_is_ro[i] && env->slices[i].data != NULL && env->slices[i].cap > 0) {
+                uint64_t nb = (uint64_t)env->slices[i].cap * (uint64_t)bct->slice_elem_size[i];
+                if (nb <= (uint64_t)(AV_DAD_MAX_SNAP_BYTES - total_snap)) {
+                    slice_snap_off[i] = total_snap;
+                    slice_snap_len[i] = (size_t)nb;
+                    total_snap += (size_t)nb;
+                }
+            }
+        }
+        if (total_snap > AV_DAD_STACK_SNAP_BYTES) {
+            snap_buf = (uint8_t *)malloc(total_snap);
+            if (snap_buf) {
+                snap_heap = true;
+            } else {
+                total_snap = 0u;
+            }
+        }
+        if (total_snap > 0u) {
+            uint32_t saved_pkru = 0u;
+            bool switched = av_pkru_enter_tenant_voucher(v, caller_tenant, &saved_pkru);
+            for (uint32_t i = 0; i < bct->n_slices; i++) {
+                if (slice_snap_len[i] > 0u) {
+                    memcpy(snap_buf + slice_snap_off[i], env->slices[i].data, slice_snap_len[i]);
+                }
+            }
+            av_pkru_exit(switched, saved_pkru);
+        }
+
+        env->status = SOL_V5_OK;
+        (void)av_invoke_stella_codelet(v, caller_tenant, tau_fn, env, 1024);
+        int64_t bridge_status = env->status;
+        if (bridge_status != SOL_V5_OK) {
+            if (total_snap > 0u) {
+                uint32_t saved_pkru = 0u;
+                bool switched = av_pkru_enter_tenant_voucher(v, caller_tenant, &saved_pkru);
+                for (uint32_t i = 0; i < bct->n_slices; i++) {
+                    if (slice_snap_len[i] > 0u) {
+                        memcpy(env->slices[i].data, snap_buf + slice_snap_off[i], slice_snap_len[i]);
+                    }
+                    env->slices[i].len = orig_len[i];
+                }
+                av_pkru_exit(switched, saved_pkru);
+            }
+            if (snap_heap) free(snap_buf);
+            av_slot_unlock_exclusive(slot, false);
+            pthread_mutex_unlock(&v->ctrl_lock);
+            int fk = (bridge_status == SOL_V5_TRAP_FUEL_EXHAUSTED) ? 5 : 2;
+            av_fuse_record_fault(v, caller_tenant, fk);
+            return (bridge_status == SOL_V5_TRAP_FUEL_EXHAUSTED)
+                       ? AV_ERR_FUEL_EXHAUSTED
+                       : AV_ERR_BRIDGE_FAILED;
+        }
+        if (snap_heap) free(snap_buf);
     }
 
     atomic_store_explicit(&slot->entry_rx,
@@ -1598,7 +2017,7 @@ AV_API AvStatus av_cap_live_swap_dad(AvVisor *v, uint8_t caller_tenant, uint32_t
 }
 
 /* =========================================================================
- * Zero-Copy Visor-Private Pipe & Capability VFS
+ * Zero-Copy Visor-Private Pipe & Capability VFS (SEC-45 Error-Path Cleanup)
  * ========================================================================= */
 AV_API AvStatus av_pipe_create(AvVisor *v, uint8_t tenant_id, const char *label,
                                uint32_t *out_pipe_id) {
@@ -1619,7 +2038,10 @@ AV_API AvStatus av_pipe_create(AvVisor *v, uint8_t tenant_id, const char *label,
     AvVoucher *rvd = NULL;
     st = av_voucher_pin_fast(v, tenant_id, ring_vh, AV_PIPE_CAPACITY,
                              AV_RIGHT_READ | AV_RIGHT_WRITE | AV_RIGHT_PIPE, true, &rptr, &rvd);
-    if (st != AV_OK) return st;
+    if (st != AV_OK) {
+        av_voucher_free_kernel_internal(v, ring_vh);
+        return st;
+    }
     av_voucher_unpin(rvd);
 
     pthread_mutex_lock(&v->ctrl_lock);
@@ -1643,6 +2065,7 @@ AV_API AvStatus av_pipe_create(AvVisor *v, uint8_t tenant_id, const char *label,
         }
     }
     pthread_mutex_unlock(&v->ctrl_lock);
+    av_voucher_free_kernel_internal(v, ring_vh);
     return AV_ERR_CAPACITY;
 }
 
@@ -1685,7 +2108,10 @@ AV_API AvStatus av_vfs_create_file(AvVisor *v, uint8_t tenant_id, const char *pa
     AvVoucher *bvd = NULL;
     st = av_voucher_pin_fast(v, tenant_id, vh, AV_VFS_FILE_CAP,
                              AV_RIGHT_READ | AV_RIGHT_WRITE | AV_RIGHT_VFS, true, &dst, &bvd);
-    if (st != AV_OK) return st;
+    if (st != AV_OK) {
+        av_voucher_free_kernel_internal(v, vh);
+        return st;
+    }
     if (initial_data && len > 0) {
         memcpy(dst, initial_data, len);
     }
@@ -1699,6 +2125,7 @@ AV_API AvStatus av_vfs_create_file(AvVisor *v, uint8_t tenant_id, const char *pa
             vf->path_len == (uint16_t)plen && vf->path_hash == ph &&
             memcmp(vf->path, path, plen) == 0) {
             pthread_mutex_unlock(&v->ctrl_lock);
+            av_voucher_free_kernel_internal(v, vh);
             return AV_ERR_ALREADY_EXISTS;
         }
     }
@@ -1720,6 +2147,7 @@ AV_API AvStatus av_vfs_create_file(AvVisor *v, uint8_t tenant_id, const char *pa
         }
     }
     pthread_mutex_unlock(&v->ctrl_lock);
+    av_voucher_free_kernel_internal(v, vh);
     return AV_ERR_CAPACITY;
 }
 
@@ -1784,12 +2212,15 @@ static inline AvStatus av_syscall_exec_one(AvVisor *v, AvTenant *t, uint8_t call
             uint32_t idx = (uint32_t)(head & (uint64_t)AV_PIPE_MASK);
             uint32_t first = AV_PIPE_CAPACITY - idx;
             if (nbytes > 0) {
+                uint32_t saved_pkru = 0u;
+                bool switched = av_pkru_enter_tenant_voucher(v, caller_tenant, &saved_pkru);
                 if (first >= nbytes) {
                     memcpy(ring + idx, src, nbytes);
                 } else {
                     memcpy(ring + idx, src, first);
                     memcpy(ring, src + first, nbytes - first);
                 }
+                av_pkru_exit(switched, saved_pkru);
             }
             atomic_store_explicit(&pm->head, head + (uint64_t)nbytes, memory_order_release);
             av_spin_unlock(&pm->prod_lock);
@@ -1840,12 +2271,15 @@ static inline AvStatus av_syscall_exec_one(AvVisor *v, AvTenant *t, uint8_t call
             uint32_t idx = (uint32_t)(tail & (uint64_t)AV_PIPE_MASK);
             uint32_t first = AV_PIPE_CAPACITY - idx;
             if (nbytes > 0) {
+                uint32_t saved_pkru = 0u;
+                bool switched = av_pkru_enter_tenant_voucher(v, caller_tenant, &saved_pkru);
                 if (first >= nbytes) {
                     memcpy(dst, ring + idx, nbytes);
                 } else {
                     memcpy(dst, ring + idx, first);
                     memcpy(dst + first, ring, nbytes - first);
                 }
+                av_pkru_exit(switched, saved_pkru);
             }
             atomic_store_explicit(&pm->tail, tail + (uint64_t)nbytes, memory_order_release);
             av_spin_unlock(&pm->cons_lock);
@@ -1865,18 +2299,25 @@ static inline AvStatus av_syscall_exec_one(AvVisor *v, AvTenant *t, uint8_t call
                                               AV_RIGHT_READ, false, &path_ptr, &path_vd);
             if (st != AV_OK) return st;
 
+            uint32_t saved_pkru = 0u;
+            bool switched = av_pkru_enter_tenant_voucher(v, caller_tenant, &saved_pkru);
             uint64_t ph = av_fnv1a_64(path_ptr, path_len);
+            int64_t found_fd = -1;
             for (uint32_t i = 0; i < AV_MAX_VFS_FILES; i++) {
                 const AvVfsFile *vf = &v->vfs[i];
                 if (vf->active && vf->tenant_id == caller_tenant &&
                     vf->path_len == path_len && vf->path_hash == ph &&
                     memcmp(vf->path, path_ptr, path_len) == 0) {
-                    av_voucher_unpin(path_vd);
-                    *out_ret = (int64_t)i;
-                    return AV_OK;
+                    found_fd = (int64_t)i;
+                    break;
                 }
             }
+            av_pkru_exit(switched, saved_pkru);
             av_voucher_unpin(path_vd);
+            if (found_fd >= 0) {
+                *out_ret = found_fd;
+                return AV_OK;
+            }
             return AV_ERR_VFS_NOT_FOUND;
         }
 
@@ -1919,7 +2360,12 @@ static inline AvStatus av_syscall_exec_one(AvVisor *v, AvTenant *t, uint8_t call
                 uint32_t sz_locked = atomic_load_explicit(&vf->size_bytes, memory_order_acquire);
                 uint32_t actual = (off >= sz_locked) ? 0u : (sz_locked - off);
                 if (actual > to_read) actual = to_read;
-                if (actual > 0) memcpy(dst_ptr, vf->backing_ptr + off, actual);
+                if (actual > 0) {
+                    uint32_t saved_pkru = 0u;
+                    bool switched = av_pkru_enter_tenant_voucher(v, caller_tenant, &saved_pkru);
+                    memcpy(dst_ptr, vf->backing_ptr + off, actual);
+                    av_pkru_exit(switched, saved_pkru);
+                }
                 av_spin_unlock(&vf->io_lock);
                 to_read = actual;
             }
@@ -1942,6 +2388,8 @@ static inline AvStatus av_syscall_exec_one(AvVisor *v, AvTenant *t, uint8_t call
                                               AV_RIGHT_READ, false, &path_ptr, &path_vd);
             if (st != AV_OK) return st;
 
+            uint32_t saved_pkru = 0u;
+            bool switched = av_pkru_enter_tenant_voucher(v, caller_tenant, &saved_pkru);
             uint64_t ph = av_fnv1a_64(path_ptr, path_len);
             AvVfsFile *vf = NULL;
             for (uint32_t i = 0; i < AV_MAX_VFS_FILES; i++) {
@@ -1953,6 +2401,7 @@ static inline AvStatus av_syscall_exec_one(AvVisor *v, AvTenant *t, uint8_t call
                     break;
                 }
             }
+            av_pkru_exit(switched, saved_pkru);
             av_voucher_unpin(path_vd);
             if (!vf) return AV_ERR_VFS_NOT_FOUND;
 
@@ -1976,7 +2425,12 @@ static inline AvStatus av_syscall_exec_one(AvVisor *v, AvTenant *t, uint8_t call
                 av_spin_lock(&vf->io_lock);
                 uint32_t sz_locked = atomic_load_explicit(&vf->size_bytes, memory_order_acquire);
                 uint32_t actual = (sz_locked < to_read) ? sz_locked : to_read;
-                if (actual > 0) memcpy(dst_ptr, vf->backing_ptr, actual);
+                if (actual > 0) {
+                    uint32_t saved_pkru2 = 0u;
+                    bool switched2 = av_pkru_enter_tenant_voucher(v, caller_tenant, &saved_pkru2);
+                    memcpy(dst_ptr, vf->backing_ptr, actual);
+                    av_pkru_exit(switched2, saved_pkru2);
+                }
                 av_spin_unlock(&vf->io_lock);
                 to_read = actual;
             }
@@ -2026,7 +2480,12 @@ static inline AvStatus av_syscall_exec_one(AvVisor *v, AvTenant *t, uint8_t call
                 return st;
             }
             av_spin_lock(&vf->io_lock);
-            if (nbytes > 0) memcpy(dst_ptr, src_ptr, nbytes);
+            if (nbytes > 0) {
+                uint32_t saved_pkru = 0u;
+                bool switched = av_pkru_enter_tenant_voucher(v, caller_tenant, &saved_pkru);
+                memcpy(dst_ptr, src_ptr, nbytes);
+                av_pkru_exit(switched, saved_pkru);
+            }
             uint32_t prev_sz = atomic_load_explicit(&vf->size_bytes, memory_order_relaxed);
             if (off + nbytes > prev_sz) {
                 atomic_store_explicit(&vf->size_bytes, off + nbytes, memory_order_release);
@@ -2115,7 +2574,7 @@ static inline AvStatus av_syscall_exec_one(AvVisor *v, AvTenant *t, uint8_t call
                 return AV_ERR_INVALID_ARG;
             }
 
-            /* SEC-24: Re-verify runtime SolV5CapEnv descriptors against active build contract */
+            /* SEC-24 & SEC-37: Re-verify runtime SolV5CapEnv descriptors against active build contract */
             AvStatus env_st = av_validate_contract_and_env(&v->builds[cidx][ab_idx].contract, env);
             if (env_st != AV_OK) {
                 if (exclusive) av_slot_unlock_exclusive(slot, false);
@@ -2129,7 +2588,7 @@ static inline AvStatus av_syscall_exec_one(AvVisor *v, AvTenant *t, uint8_t call
             uint32_t done = 0u;
             for (; done < iters; done++) {
                 env->status = SOL_V5_OK;
-                r = av_invoke_stella_codelet(fn, env, fuel);
+                r = av_invoke_stella_codelet(v, caller_tenant, fn, env, fuel);
                 env_status = env->status;
                 if (env_status != SOL_V5_OK) {
                     done++;
@@ -2416,6 +2875,92 @@ AV_API AvDudectResult av_dudect_audit_receipt(const AvVisor *v, const AvReceipt 
         }
     }
     (void)sink;
+
+    AvDudectResult res = av_dudect_compute(ta, tb, samples_per_class);
+    free(ta);
+    free(tb);
+    return res;
+}
+
+/* SEC-46: Secret-key Ed25519 signing constant-time Dudect audit.
+ * Compares ns_ed25519_sign() execution timing across two secret key classes:
+ *   Class A: fixed all-zero (minimum Hamming weight) 32-byte seed
+ *   Class B: visor's live OS-CSPRNG random 32-byte seed (or fixed high-Hamming seed if v==NULL)
+ * Uses constant-address masked in-place selection and randomized pair ordering.
+ */
+AV_API AvDudectResult av_dudect_audit_ed25519_sign(const AvVisor *v, uint32_t samples_per_class) {
+    AvDudectResult empty;
+    memset(&empty, 0, sizeof(empty));
+    if (samples_per_class < 50u) samples_per_class = 50u;
+    if (samples_per_class > 2000u) samples_per_class = 2000u;
+
+    uint64_t *ta = (uint64_t *)calloc(samples_per_class, sizeof(uint64_t));
+    uint64_t *tb = (uint64_t *)calloc(samples_per_class, sizeof(uint64_t));
+    if (!ta || !tb) { free(ta); free(tb); return empty; }
+
+    __attribute__((aligned(64))) uint8_t seed_a[32];
+    __attribute__((aligned(64))) uint8_t pk_a[32];
+    __attribute__((aligned(64))) uint8_t seed_b[32];
+    __attribute__((aligned(64))) uint8_t pk_b[32];
+    __attribute__((aligned(64))) uint8_t work_seed[32];
+    __attribute__((aligned(64))) uint8_t work_pk[32];
+    __attribute__((aligned(64))) uint8_t msg[AV_RECEIPT_MSG_LEN];
+    __attribute__((aligned(64))) uint8_t sig[64];
+
+    memset(seed_a, 0x00, sizeof(seed_a));
+    ns_ed25519_publickey(seed_a, pk_a);
+    if (v) {
+        memcpy(seed_b, v->ed25519_seed, 32u);
+        memcpy(pk_b, v->ed25519_pk, 32u);
+    } else {
+        for (uint32_t i = 0; i < 32u; i++) seed_b[i] = (uint8_t)(0xFFu ^ (i * 19u));
+        ns_ed25519_publickey(seed_b, pk_b);
+    }
+    for (uint32_t i = 0; i < AV_RECEIPT_MSG_LEN; i++) msg[i] = (uint8_t)(0xA5u ^ (i * 7u));
+
+    volatile uint64_t sink = 0ULL;
+    for (uint32_t w = 0; w < 12u; w++) {
+        uint8_t is_a = (uint8_t)(w & 1u);
+        uint8_t ma = (uint8_t)(0u - is_a);
+        uint8_t mb = (uint8_t)(~ma);
+        for (uint32_t k = 0; k < 32u; k++) {
+            work_seed[k] = (uint8_t)((seed_a[k] & ma) | (seed_b[k] & mb));
+            work_pk[k]   = (uint8_t)((pk_a[k] & ma) | (pk_b[k] & mb));
+        }
+        ns_ed25519_sign(msg, sizeof(msg), work_seed, work_pk, sig);
+        sink += sig[0] ^ sig[63];
+    }
+
+    uint64_t *bins[2] = { tb, ta };
+    uint64_t rng = 0x517CC1B727220A95ULL;
+    for (uint32_t i = 0; i < samples_per_class; i++) {
+        rng ^= rng << 13; rng ^= rng >> 7; rng ^= rng << 17;
+        uint8_t a_first = (uint8_t)(rng & 1ULL);
+        for (uint8_t pass = 0; pass < 2u; pass++) {
+            uint8_t is_a = (uint8_t)(a_first ^ pass);
+            uint8_t ma = (uint8_t)(0u - is_a);
+            uint8_t mb = (uint8_t)(~ma);
+            for (uint32_t k = 0; k < 32u; k++) {
+                work_seed[k] = (uint8_t)((seed_a[k] & ma) | (seed_b[k] & mb));
+                work_pk[k]   = (uint8_t)((pk_a[k] & ma) | (pk_b[k] & mb));
+            }
+#if defined(__x86_64__)
+            __asm__ __volatile__("mfence\n\tlfence" : : : "memory");
+#else
+            av_spec_barrier();
+#endif
+            uint64_t c0 = av_rdtscp_cycles();
+            ns_ed25519_sign(msg, sizeof(msg), work_seed, work_pk, sig);
+            uint64_t c1 = av_rdtscp_cycles();
+            sink += sig[0] ^ sig[63];
+            bins[is_a][i] = c1 - c0;
+        }
+    }
+    (void)sink;
+
+    av_secure_zero(seed_a, sizeof(seed_a));
+    av_secure_zero(seed_b, sizeof(seed_b));
+    av_secure_zero(work_seed, sizeof(work_seed));
 
     AvDudectResult res = av_dudect_compute(ta, tb, samples_per_class);
     free(ta);

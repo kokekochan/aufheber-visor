@@ -1,4 +1,4 @@
-name: AUFHEBER-VISOR v4.0.0 CI
+name: AUFHEBER-VISOR v4.1.0 CI
 
 on:
   push:
@@ -19,7 +19,7 @@ jobs:
         cc: [gcc, clang]
     steps:
       - uses: actions/checkout@v4
-      - name: Build & Run 48-Vector Security Suite + Dudect + Nano + MT Stress
+      - name: Build & Run 56-Vector Security Suite + Dudect + Nano + MT Stress
         run: make CC=${{ matrix.cc }} all test
       - name: Verify ELF Hardening, PKU WRPKRU Gate, Spectre SBB Mask & AV_API-Only DSO
         run: |
@@ -30,11 +30,11 @@ jobs:
           objdump -d build/aufheber_visor.o | grep -q sbb
           SYM_COUNT=$(nm -D --defined-only libaufheber_visor.so | grep ' T ' | wc -l)
           echo "Exported dynamic function symbols: $SYM_COUNT"
-          test "$SYM_COUNT" -le 32
+          test "$SYM_COUNT" -le 36
           ! nm -D --defined-only libaufheber_visor.so | grep ' T ' | grep -vE ' T av_'
       - name: Run ASan + UBSan Suite & 100,000-Iteration 5-Mode Fuzz Campaign
         run: make CC=${{ matrix.cc }} sanitize
-      - name: Verify Python ctypes Memory Audit & ABI 4.0.0
+      - name: Verify Python ctypes Memory Audit & ABI 4.1.0
         run: python3 python/aufheber_visor.py
 
   linux-cmake:
@@ -57,13 +57,13 @@ jobs:
         run: bazel test --test_output=errors //...
 
   formal-smt2:
-    name: Z3 QF_BV (12 Theorems) + SymPy Symbolic Verification
+    name: Z3 QF_BV (13 Theorems) + SymPy Symbolic Verification
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
-      - name: Install Z3 & Verify All 12 Proof Obligations
+      - name: Install Z3 & Verify All 13 Proof Obligations
         run: |
           sudo apt-get update && sudo apt-get install -y z3 python3-sympy
           z3 formal/aufheber_visor_invariants.smt2 | tee /tmp/z3_out.txt
-          test "$(grep -c '^unsat$' /tmp/z3_out.txt)" -eq 12
+          test "$(grep -c '^unsat$' /tmp/z3_out.txt)" -eq 13
           python3 formal/verify_invariants_symbolic.py

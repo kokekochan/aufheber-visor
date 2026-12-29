@@ -81,6 +81,11 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
         uint32_t n = delta & 63u;
         (void)av_voucher_read(g_fuzz_visor, g_tid_a, h, tmp, n);
         (void)av_voucher_write(g_fuzz_visor, g_tid_b, h, tmp, n);
+        void *pptr = NULL;
+        AvVoucherPin pin;
+        if (av_voucher_pin(g_fuzz_visor, g_tid_a, h, n > 0u ? n : 1u, AV_RIGHT_READ, &pptr, &pin) == AV_OK) {
+            (void)av_voucher_unpin_handle(g_fuzz_visor, &pin);
+        }
     } else if (mode == 3 && plen >= sizeof(AvReceipt) + 4) {
         AvReceipt r;
         memcpy(&r, payload, sizeof(AvReceipt));
@@ -148,7 +153,7 @@ int main(int argc, char **argv) {
     }
     uint64_t t1 = av_now_ns();
     double elapsed_ms = (double)(t1 - t0) * 1e-6;
-    printf("AUFHEBER-VISOR v4.0.0 Fuzz Campaign: %llu iterations PASS (0 crashes, 0 sanitizer traps) in %.2f ms\n",
+    printf("AUFHEBER-VISOR v4.1.0 Fuzz Campaign: %llu iterations PASS (0 crashes, 0 sanitizer traps) in %.2f ms\n",
            (unsigned long long)iters, elapsed_ms);
     printf("  Mode breakdown: stella_x86=%llu, syscall=%llu, voucher=%llu, receipt=%llu, batch_ring=%llu\n",
            (unsigned long long)mode_counts[0], (unsigned long long)mode_counts[1],
@@ -159,7 +164,7 @@ int main(int argc, char **argv) {
         FILE *jf = fopen(json_out, "w");
         if (jf) {
             fprintf(jf, "{\n");
-            fprintf(jf, "  \"version\": \"4.0.0\",\n");
+            fprintf(jf, "  \"version\": \"4.1.0\",\n");
             fprintf(jf, "  \"iterations\": %llu,\n", (unsigned long long)iters);
             fprintf(jf, "  \"crashes\": 0,\n");
             fprintf(jf, "  \"elapsed_ms\": %.3f,\n", elapsed_ms);

@@ -225,8 +225,8 @@ void av_nano_main(void) {
     }
 
     /* Emit strict JSON on stdout */
-    nano_write_str("{\n  \"runtime\": \"aufheber_visor_nano_freestanding_nostdlib\",\n");
-    nano_write_str("  \"version\": \"4.0.0\",\n");
+    nano_write_str("{\n  \"runtime\": \"aufheber_visor_nano_primitive_floor_probe\",\n");
+    nano_write_str("  \"version\": \"4.1.0\",\n");
     nano_write_str("  \"voucher_guard_ok\": "); nano_write_str(voucher_ok ? "true" : "false"); nano_write_str(",\n");
     nano_write_str("  \"memfd_seals_dec\": "); nano_write_u64(seals); nano_write_str(",\n");
     nano_write_str("  \"batch_100k_elapsed_ns\": "); nano_write_u64(elapsed_ns); nano_write_str(",\n");

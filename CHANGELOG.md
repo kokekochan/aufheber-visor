@@ -2,6 +2,39 @@
 
 All notable changes to **AUFHEBER-VISOR** follow Semantic Versioning.
 
+## [4.1.0] - 2026-12-29 (Waterproofing Audit Remediation: `SEC-37`..`SEC-47`)
+
+### Security, Isolation, Cryptographic & Formal Fixes (`SEC-37`..`SEC-47`)
+- **`SEC-37` (Critical, Memory Safety):** Added explicit `SolV5Dict.slot_cap` and `StellaV5Contract.dict_slot_cap[V5_MAX_DICTS]`; rejected `slot_mask == UINT64_MAX` wraparound, non-power-of-two masks, and `slot_mask + 1 > slot_cap` (`RT-49`, Formal Theorem `T13`).
+- **`SEC-38` (High, Hardware Isolation):** Wired real per-tenant Linux PKU (`pkey_alloc` / `pkey_mprotect` / `WRPKRU`+`LFENCE` guest domain entry isolating other tenants' pkeys while preserving host pkey 0) and added forked-child `av_verify_tier3_pku_fault(v, tenant_a, tenant_b)` checking `SEGV_PKUERR` (`RT-50`).
+- **`SEC-39` (High, Live Update Integrity):** Stored `StellaV5Contract` in `AvAdmittedBridge`, validated both target and bridge contracts against `slot->state_env`, and added stack-first (4 KiB, 64 KiB heap fallback) writable-slice snapshot + atomic rollback whenever a DAD bridge traps or returns non-`SOL_V5_OK` (`RT-51`).
+- **`SEC-40` (High, Capability Escalation):** Enforced voucher rights ceiling at `av_voucher_alloc()` — rejects `rights_mask == 0` (`AV_ERR_INVALID_ARG`) and any rights bit exceeding the tenant's active `rights_mask` (`AV_ERR_RIGHTS`, `RT-52`).
+- **`SEC-41` (Critical, Use-After-Free):** Removed unpinned `av_voucher_get_ptr()` from the public ABI and replaced it with explicit lease-pinned `av_voucher_pin()` / `av_voucher_unpin_handle()`, blocking concurrent `av_voucher_free` until unpinned and failing closed on double-unpin (`RT-53`).
+- **`SEC-42` (High, Host ASLR Non-Disclosure):** Added Stella v5 Pass-5 pointer-taint tracking (`V5_ERR_PTR_LEAK = 27`), rejecting direct and transitive leakage of host slice/dictionary/env/stack pointers into `SolV5CapEnv` outputs, partial stack spills, ALU operands, or `rax` at epilogue (`RT-54`).
+- **`SEC-43` (Medium, Sealing Telemetry Integrity):** Separated kernel `PR_SET_MDWE` probe (`mdwe_supported`) from live in-process enforcement (`mdwe_enforced_in_process`), activating in-process `PR_SET_MDWE` only when `strict_baremetal = true`.
+- **`SEC-44` (Medium, Kernel Sealing Lifecycle):** Added explicit `mseal_vmas_retained` counter for `mseal(2)`-locked VMAs that Linux forbids `munmap` from reclaiming, plus `0x3F -> 0x2F` fallback when `F_SEAL_FUTURE_WRITE` is unsupported.
+- **`SEC-45` (Low, Teardown Hygiene):** Freed internal `kernel_only` pipe ring vouchers cleanly during `av_visor_destroy()`.
+- **`SEC-46` (High, Cryptographic Hardening):** Added `ge_is_small_order()` in `ns_ed25519_verify()` to reject identity and order-2/4/8 torsion public keys/nonces, and added `av_dudect_audit_ed25519_sign()` to audit secret-key Ed25519 scalar multiplication under strict `|t| <= 4.5` (`RT-55`).
+- **`SEC-47` (High, Fault Counter Saturation):** Replaced non-saturating atomic increment in `av_fuse_record_fault()` with `av_atomic_sat_inc_u32()` so fault counters at `UINT32_MAX` saturate instead of wrapping to `0` (`RT-56`, upgraded Formal Theorem `T5`).
+
+### Formal Verification & Honest Scoping
+- **Non-Tautological Formal Proofs (`13/13 PROVEN`):** Replaced tautological `T5` with exact 2-case saturating transition proof, upgraded `T10` to a 4-step unrolled batch-ring state machine (`k=0` pre-entry + mid-batch trip), upgraded `T12` to universally quantified slice indexing `i < len`, and added `T13` (`SEC-37` dictionary `slot_mask`/`slot_cap` safety).
+- **Telemetry & Nomenclature Synchronization:** Labeled `aufheber_visor_nano` honestly as `aufheber_visor_nano_primitive_floor_probe`, labeled `av_warm_receipt` honestly as O(1) cached re-admission (`av_cached_readmit`), added end-of-run atomic audit conservation assertions (`retained + dropped == total`), and bumped ABI to `0x040100` (`33` `AV_API`-only `av_*` symbols).
+
+## [4.0.1] - 2026-12-29 (Post-Publish CI & Concurrency Hardening)
+
+### Fixed (`CI-01`..`CI-07`)
+- **`CI-01` (`formal/verify_invariants_symbolic.py`):** Replaced hardcoded sandbox JSON path with portable `Path(__file__).resolve().parent.parent / "data"` (verified on live Ubuntu 24.04 CI with real `Z3` `12/12 unsat` + SymPy `12/12`).
+- **`CI-02` (`BUILD.bazel`):** Separated `CORE_COPTS` (hardened, default visibility) from `STRICT_COPTS` (`-fvisibility=hidden` retained on public `aufheber_visor`) so Bazel 7+ `bazel test //...` passes `2/2`.
+- **`CI-03` (`src/aufheber_visor_nano.c`):** Replaced C `_start` with an exact x86-64 SysV ABI assembly trampoline (`xorl %ebp,%ebp; andq $-16,%rsp; call av_nano_main; ud2`), fixing Clang `-Os` SSE `movaps` stack-alignment SIGSEGV (`9,728 B` GCC / `9,616 B` Clang).
+- **`CI-04` (`src/aufheber_visor.c`):** Rewrote `av_ct_eq` as a branchless register accumulator with opaque `asm` barrier, added Intel SDM trailing `lfence` in `av_rdtscp_cycles`, and updated both Dudect harnesses to constant-address updates, `mfence; lfence`, and branchless `bins[is_a][i]` storage without weakening `|t| > 4.5` (Clang `|t| = 0.90`; Local Release `0.456`; ASan+UBSan `0.79`).
+- **`CI-05` (`src/aufheber_visor.c`):** Added `av_invoke_stella_codelet` with Clang-only `__attribute__((no_sanitize("function")))` strictly for the two page-aligned `mmap` RX sealed-codelet calls so Clang 17+ `-fsanitize=function` does not SEGV at `[fn - 8]`.
+- **`CI-06` (`src/aufheber_visor.c`):** Reversed acquire load order (`rights_mask` before `fuse.tripped`) in `av_syscall_dispatch` and `av_syscall_batch` for C11 release-acquire causal ordering against `av_tenant_quarantine` (`RT-48`).
+- **`CI-07` (`src/aufheber_visor.c`):** Filled `cqes[0..count-1]` with `AV_ERR_QUARANTINED` and `ret = 0` on pre-entry quarantine return in `av_syscall_batch`, preventing reused CQE rings from exposing stale `AV_OK` entries (`RT-45`).
+
+### Adjudicated
+- Verified live on Ubuntu 24.04 AWS `Linux 7.0.0-1018-aws` with active hardware PKU (`TIER3_HW_PKU_WRPKRU_ACTIVE`, `PKU=1`, `OSPKE=1`, `0x3f`, `mseal=1`, `MDWE=1`): `1.67 ns/op` batched `getpid()` (`7,197×` vs. published gVisor), `3.45 MiB` 1T `VmRSS`, `48/48 PASS`, `100k` ASan+UBSan fuzz ops (`0` crashes).
+
 ## [4.0.0] - 2026-12-28
 
 ### Security & Concurrency Fixes (`SEC-23`..`SEC-36`)

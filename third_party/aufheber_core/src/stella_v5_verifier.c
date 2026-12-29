@@ -48,6 +48,7 @@ const char *stella_v5_error_name(int32_t err) {
     case V5_ERR_RO_VIOLATION:         return "V5_ERR_RO_VIOLATION";
     case V5_ERR_UNVERIFIED_BASE:      return "V5_ERR_UNVERIFIED_BASE";
     case V5_ERR_OOM:                  return "V5_ERR_OOM";
+    case V5_ERR_PTR_LEAK:             return "V5_ERR_PTR_LEAK";
     default:                          return "V5_ERR_UNKNOWN";
     }
 }
@@ -1951,6 +1952,12 @@ int32_t stella_v5_verify_reentrant(
             for (int32_t i = bb_start[b]; i < bb_end[b]; i++) {
                 const StellaV5Insn *in = &insns[i];
                 if (in_epilogue[i]) {
+                    /* SEC-42: Host ASLR non-disclosure — return register rax must be TAG_SCALAR */
+                    if (regs[0].kind != TAG_SCALAR) {
+                        fail_res(out_res, V5_ERR_PTR_LEAK, in->offset, 0,
+                                 "non-scalar host pointer returned in rax at epilogue (SEC-42)");
+                        goto cleanup_pass5_fail;
+                    }
                     cmp_kind = CMP_NONE;
                     continue;
                 }
@@ -1972,6 +1979,15 @@ int32_t stella_v5_verify_reentrant(
                             goto cleanup_pass5_fail;
                         }
                     }
+                    /* SEC-42: Memory-operand read-modify-write ALU/CMP ops cannot read pointer dst */
+                    if (!in->is_store && in->op != V5_OP_LOAD &&
+                        in->op != V5_OP_MOVZX && in->op != V5_OP_MOVSX &&
+                        in->op != V5_OP_MOVSD_LOAD && in->dst >= 0 && in->dst < 16 &&
+                        regs[in->dst].kind != TAG_SCALAR) {
+                        fail_res(out_res, V5_ERR_PTR_LEAK, in->offset, 0,
+                                 "pointer register consumed by memory ALU/compare op (SEC-42)");
+                        goto cleanup_pass5_fail;
+                    }
 
                     RegCap bcap = regs[base];
                     if (bcap.kind == TAG_STACK) {
@@ -1987,6 +2003,13 @@ int32_t stella_v5_verify_reentrant(
                                 slot_i < n_slots && in->src >= 0 && in->src < 16) {
                                 slots[slot_i] = regs[in->src];
                             } else {
+                                /* SEC-42: Sub-8B or misaligned stack store cannot launder pointer regs */
+                                if (in->op == V5_OP_STORE && in->src >= 0 && in->src < 16 &&
+                                    regs[in->src].kind != TAG_SCALAR) {
+                                    fail_res(out_res, V5_ERR_PTR_LEAK, in->offset, 0,
+                                             "unaligned/partial stack store of pointer register (SEC-42)");
+                                    goto cleanup_pass5_fail;
+                                }
                                 int32_t s_lo = in->disp / 8;
                                 int32_t s_hi = (int32_t)(((int64_t)in->disp + (int64_t)in->width - 1) / 8);
                                 if (s_hi >= n_slots) s_hi = n_slots - 1;
@@ -1999,10 +2022,34 @@ int32_t stella_v5_verify_reentrant(
                                 slots[slot_i].kind != TAG_UNKNOWN) {
                                 regs[in->dst] = slots[slot_i];
                             } else {
+                                /* SEC-42: Sub-8B or misaligned load from a pointer-holding stack slot */
+                                int32_t s_lo = in->disp / 8;
+                                int32_t s_hi = (int32_t)(((int64_t)in->disp + (int64_t)in->width - 1) / 8);
+                                if (s_hi >= n_slots) s_hi = n_slots - 1;
+                                for (int32_t s = s_lo; s <= s_hi; s++) {
+                                    if (slots[s].kind != TAG_SCALAR) {
+                                        fail_res(out_res, V5_ERR_PTR_LEAK, in->offset, 0,
+                                                 "partial/misaligned load from pointer stack slot (SEC-42)");
+                                        goto cleanup_pass5_fail;
+                                    }
+                                }
                                 assign_scalar_reg(&regs[in->dst], in);
                             }
-                        } else if (insn_writes_gpr_dst(in)) {
-                            assign_scalar_reg(&regs[in->dst], in);
+                        } else {
+                            /* SEC-42: Non-LOAD memory read from stack slot must read scalar-only slots */
+                            int32_t s_lo = in->disp / 8;
+                            int32_t s_hi = (int32_t)(((int64_t)in->disp + (int64_t)in->width - 1) / 8);
+                            if (s_hi >= n_slots) s_hi = n_slots - 1;
+                            for (int32_t s = s_lo; s <= s_hi; s++) {
+                                if (slots[s].kind != TAG_SCALAR) {
+                                    fail_res(out_res, V5_ERR_PTR_LEAK, in->offset, 0,
+                                             "ALU/SSE read from pointer-holding stack slot (SEC-42)");
+                                    goto cleanup_pass5_fail;
+                                }
+                            }
+                            if (insn_writes_gpr_dst(in)) {
+                                assign_scalar_reg(&regs[in->dst], in);
+                            }
                         }
                         continue;
                     } else if (bcap.kind == TAG_ENV) {
@@ -2018,49 +2065,89 @@ int32_t stella_v5_verify_reentrant(
                                          "write to immutable SolV5CapEnv capability descriptor");
                                 goto cleanup_pass5_fail;
                             }
-                        } else if (in->op == V5_OP_LOAD && in->dst >= 0 && in->dst < 16) {
-                            assign_scalar_reg(&regs[in->dst], in);
-                            /* PoC 1C fix: capability pointers & length/cap/mask provenance require
-                             * strictly 64-bit loads (in->width == 8)! */
-                            if (in->width == 8) {
-                                if (in->disp >= 160 && in->disp < 672) {
-                                    int32_t srel = in->disp - 160;
-                                    uint8_t sid  = (uint8_t)(srel / 32);
-                                    int32_t foff = srel % 32;
-                                    if (sid < contract->n_slices && sid < V5_MAX_SLICES) {
-                                        if (foff == 0) {
-                                            regs[in->dst].kind = TAG_SLICE;
-                                            regs[in->dst].cap_id = sid;
-                                            regs[in->dst].is_ro = contract->slice_is_ro[sid];
-                                        } else if (foff == 8) {
-                                            regs[in->dst].env_val_kind = ENV_VAL_SLICE_LEN;
-                                            regs[in->dst].env_val_id = sid;
+                            if (in->op == V5_OP_STORE && in->src >= 0 && in->src < 16 &&
+                                regs[in->src].kind != TAG_SCALAR) {
+                                fail_res(out_res, V5_ERR_PTR_LEAK, in->offset, 0,
+                                         "store of host pointer register into SolV5CapEnv (SEC-42)");
+                                goto cleanup_pass5_fail;
+                            }
+                        } else {
+                            /* SEC-42: Detect any read overlapping host pointer fields in slices[] or dicts[] */
+                            int64_t r_lo = (int64_t)in->disp;
+                            int64_t r_hi = r_lo + (int64_t)in->width;
+                            bool overlaps_ptr = false;
+                            if (r_hi > 160 && r_lo < 672) {
+                                int64_t s_start = (r_lo > 160 ? r_lo - 160 : 0) / 32;
+                                int64_t s_end   = ((r_hi - 1) - 160) / 32;
+                                for (int64_t s = s_start; s <= s_end; s++) {
+                                    int64_t p_lo = 160 + s * 32;
+                                    int64_t p_hi = p_lo + 8;
+                                    if (r_lo < p_hi && r_hi > p_lo) overlaps_ptr = true;
+                                }
+                            }
+                            if (r_hi > 672 && r_lo < (int64_t)sizeof(SolV5CapEnv)) {
+                                int64_t dsz = (int64_t)sizeof(SolV5Dict);
+                                int64_t d_start = (r_lo > 672 ? r_lo - 672 : 0) / dsz;
+                                int64_t d_end   = ((r_hi - 1) - 672) / dsz;
+                                for (int64_t d = d_start; d <= d_end; d++) {
+                                    int64_t p_lo = 672 + d * dsz;
+                                    int64_t p_hi = p_lo + 16; /* entries (+0..7) and slots (+8..15) */
+                                    if (r_lo < p_hi && r_hi > p_lo) overlaps_ptr = true;
+                                }
+                            }
+                            bool valid_ptr_load = false;
+                            if (in->op == V5_OP_LOAD && in->dst >= 0 && in->dst < 16) {
+                                assign_scalar_reg(&regs[in->dst], in);
+                                /* Capability pointers & length/cap/mask provenance require strictly 64-bit loads */
+                                if (in->width == 8) {
+                                    if (in->disp >= 160 && in->disp < 672) {
+                                        int32_t srel = in->disp - 160;
+                                        uint8_t sid  = (uint8_t)(srel / 32);
+                                        int32_t foff = srel % 32;
+                                        if (sid < contract->n_slices && sid < V5_MAX_SLICES) {
+                                            if (foff == 0) {
+                                                regs[in->dst].kind = TAG_SLICE;
+                                                regs[in->dst].cap_id = sid;
+                                                regs[in->dst].is_ro = contract->slice_is_ro[sid];
+                                                valid_ptr_load = true;
+                                            } else if (foff == 8) {
+                                                regs[in->dst].env_val_kind = ENV_VAL_SLICE_LEN;
+                                                regs[in->dst].env_val_id = sid;
+                                            }
                                         }
-                                    }
-                                } else if (in->disp >= 672 &&
-                                           in->disp < (int32_t)sizeof(SolV5CapEnv)) {
-                                    int32_t drel = in->disp - 672;
-                                    uint8_t did  = (uint8_t)(drel / 48);
-                                    int32_t foff = drel % 48;
-                                    if (did < contract->n_dicts && did < V5_MAX_DICTS) {
-                                        if (foff == 0) {
-                                            regs[in->dst].kind = TAG_DICT_ENTRIES;
-                                            regs[in->dst].cap_id = did;
-                                        } else if (foff == 8) {
-                                            regs[in->dst].kind = TAG_DICT_SLOTS;
-                                            regs[in->dst].cap_id = did;
-                                        } else if (foff == 32) {
-                                            regs[in->dst].env_val_kind = ENV_VAL_DICT_ENTRY_CAP;
-                                            regs[in->dst].env_val_id = did;
-                                        } else if (foff == 40) {
-                                            regs[in->dst].env_val_kind = ENV_VAL_DICT_SLOT_MASK;
-                                            regs[in->dst].env_val_id = did;
+                                    } else if (in->disp >= 672 &&
+                                               in->disp < (int32_t)sizeof(SolV5CapEnv)) {
+                                        int32_t dsz  = (int32_t)sizeof(SolV5Dict);
+                                        int32_t drel = in->disp - 672;
+                                        uint8_t did  = (uint8_t)(drel / dsz);
+                                        int32_t foff = drel % dsz;
+                                        if (did < contract->n_dicts && did < V5_MAX_DICTS) {
+                                            if (foff == 0) {
+                                                regs[in->dst].kind = TAG_DICT_ENTRIES;
+                                                regs[in->dst].cap_id = did;
+                                                valid_ptr_load = true;
+                                            } else if (foff == 8) {
+                                                regs[in->dst].kind = TAG_DICT_SLOTS;
+                                                regs[in->dst].cap_id = did;
+                                                valid_ptr_load = true;
+                                            } else if (foff == 32) {
+                                                regs[in->dst].env_val_kind = ENV_VAL_DICT_ENTRY_CAP;
+                                                regs[in->dst].env_val_id = did;
+                                            } else if (foff == 40) {
+                                                regs[in->dst].env_val_kind = ENV_VAL_DICT_SLOT_MASK;
+                                                regs[in->dst].env_val_id = did;
+                                            }
                                         }
                                     }
                                 }
+                            } else if (insn_writes_gpr_dst(in)) {
+                                assign_scalar_reg(&regs[in->dst], in);
                             }
-                        } else if (insn_writes_gpr_dst(in)) {
-                            assign_scalar_reg(&regs[in->dst], in);
+                            if (overlaps_ptr && !valid_ptr_load) {
+                                fail_res(out_res, V5_ERR_PTR_LEAK, in->offset, 0,
+                                         "sub-64b or non-contract read of host pointer field in SolV5CapEnv (SEC-42)");
+                                goto cleanup_pass5_fail;
+                            }
                         }
                         continue;
                     } else if (bcap.kind == TAG_SLICE) {
@@ -2073,6 +2160,12 @@ int32_t stella_v5_verify_reentrant(
                         if (in->is_store && bcap.is_ro) {
                             fail_res(out_res, V5_ERR_RO_VIOLATION, in->offset, 0,
                                      "store to read-only capability slice");
+                            goto cleanup_pass5_fail;
+                        }
+                        if (in->is_store && in->op == V5_OP_STORE &&
+                            in->src >= 0 && in->src < 16 && regs[in->src].kind != TAG_SCALAR) {
+                            fail_res(out_res, V5_ERR_PTR_LEAK, in->offset, 0,
+                                     "store of host pointer register into capability slice (SEC-42)");
                             goto cleanup_pass5_fail;
                         }
                         uint8_t elem_sz = contract->slice_elem_size[sid];
@@ -2103,6 +2196,12 @@ int32_t stella_v5_verify_reentrant(
                         continue;
                     } else if (bcap.kind == TAG_DICT_SLOTS) {
                         uint8_t did = bcap.cap_id;
+                        if (in->is_store && in->op == V5_OP_STORE &&
+                            in->src >= 0 && in->src < 16 && regs[in->src].kind != TAG_SCALAR) {
+                            fail_res(out_res, V5_ERR_PTR_LEAK, in->offset, 0,
+                                     "store of host pointer register into dict slots (SEC-42)");
+                            goto cleanup_pass5_fail;
+                        }
                         bool idx_ok = (did < contract->n_dicts && did < V5_MAX_DICTS &&
                                        in->idx >= 0 &&
                                        regs[in->idx].bound_kind == BOUND_DICT_SLOT &&
@@ -2119,6 +2218,12 @@ int32_t stella_v5_verify_reentrant(
                         continue;
                     } else if (bcap.kind == TAG_DICT_ENTRIES) {
                         uint8_t did = bcap.cap_id;
+                        if (in->is_store && in->op == V5_OP_STORE &&
+                            in->src >= 0 && in->src < 16 && regs[in->src].kind != TAG_SCALAR) {
+                            fail_res(out_res, V5_ERR_PTR_LEAK, in->offset, 0,
+                                     "store of host pointer register into dict entries (SEC-42)");
+                            goto cleanup_pass5_fail;
+                        }
                         bool field_ok = ((in->disp == 0 && in->width == 8) ||
                                          (in->disp == 8 && in->width == 8) ||
                                          (in->disp == 16 && in->width == 1));
@@ -2169,6 +2274,12 @@ int32_t stella_v5_verify_reentrant(
                     block_terminated = true;
                     break;
                 } else if (in->op == V5_OP_RET) {
+                    /* SEC-42: Host ASLR non-disclosure — return register rax must be TAG_SCALAR */
+                    if (regs[0].kind != TAG_SCALAR) {
+                        fail_res(out_res, V5_ERR_PTR_LEAK, in->offset, 0,
+                                 "non-scalar host pointer returned in rax at RET (SEC-42)");
+                        goto cleanup_pass5_fail;
+                    }
                     block_terminated = true;
                     break;
                 } else if (in->op == V5_OP_JCC) {
@@ -2273,6 +2384,12 @@ int32_t stella_v5_verify_reentrant(
                     break;
                 } else if (in->op == V5_OP_CMP) {
                     cmp_kind = CMP_NONE;
+                    if ((in->dst >= 0 && in->dst < 16 && regs[in->dst].kind != TAG_SCALAR) ||
+                        (in->src >= 0 && in->src < 16 && regs[in->src].kind != TAG_SCALAR)) {
+                        fail_res(out_res, V5_ERR_PTR_LEAK, in->offset, 0,
+                                 "CMP on host pointer register leaks address bits (SEC-42)");
+                        goto cleanup_pass5_fail;
+                    }
                     if (in->width == 8 && in->dst >= 0 && in->dst < 16 &&
                         in->src >= 0 && in->src < 16 && in->dst != in->src &&
                         regs[in->dst].kind == TAG_SCALAR && regs[in->src].kind == TAG_SCALAR) {
@@ -2288,11 +2405,25 @@ int32_t stella_v5_verify_reentrant(
                     }
                 } else if (in->op == V5_OP_CMPI) {
                     cmp_kind = CMP_NONE;
+                    if (in->dst >= 0 && in->dst < 16 && regs[in->dst].kind != TAG_SCALAR) {
+                        fail_res(out_res, V5_ERR_PTR_LEAK, in->offset, 0,
+                                 "CMPI on host pointer register leaks address bits (SEC-42)");
+                        goto cleanup_pass5_fail;
+                    }
                     if (in->width == 8 && in->dst >= 0 && in->dst < 16 &&
                         regs[in->dst].kind == TAG_SCALAR && in->imm >= 0) {
                         cmp_kind = CMP_IMM;
                         cmp_reg  = in->dst;
                         cmp_imm  = (uint64_t)in->imm;
+                    }
+                } else if (in->op == V5_OP_TEST || in->op == V5_OP_TESTI) {
+                    cmp_kind = CMP_NONE;
+                    if ((in->dst >= 0 && in->dst < 16 && regs[in->dst].kind != TAG_SCALAR) ||
+                        (in->op == V5_OP_TEST && in->src >= 0 && in->src < 16 &&
+                         regs[in->src].kind != TAG_SCALAR)) {
+                        fail_res(out_res, V5_ERR_PTR_LEAK, in->offset, 0,
+                                 "TEST on host pointer register leaks address bits (SEC-42)");
+                        goto cleanup_pass5_fail;
                     }
                 } else if (in->op == V5_OP_MOV && in->dst >= 0 && in->dst < 16 &&
                            in->src >= 0 && in->src < 16) {
@@ -2300,6 +2431,11 @@ int32_t stella_v5_verify_reentrant(
                     if (in->width == 8) {
                         regs[in->dst] = regs[in->src];
                     } else {
+                        if (regs[in->src].kind != TAG_SCALAR) {
+                            fail_res(out_res, V5_ERR_PTR_LEAK, in->offset, 0,
+                                     "partial-width MOV of host pointer register (SEC-42)");
+                            goto cleanup_pass5_fail;
+                        }
                         assign_scalar_reg(&regs[in->dst], in);
                     }
                 } else if (in->op == V5_OP_CMOV && in->dst >= 0 && in->dst < 16) {
@@ -2307,13 +2443,28 @@ int32_t stella_v5_verify_reentrant(
                     if (in->width == 8 && in->src >= 0 && in->src < 16) {
                         regcap_join(&regs[in->dst], &regs[in->src]);
                     } else {
+                        if (in->src >= 0 && in->src < 16 && regs[in->src].kind != TAG_SCALAR) {
+                            fail_res(out_res, V5_ERR_PTR_LEAK, in->offset, 0,
+                                     "partial-width CMOV of host pointer register (SEC-42)");
+                            goto cleanup_pass5_fail;
+                        }
                         RegCap sc = make_scalar_cap();
                         regcap_join(&regs[in->dst], &sc);
                     }
+                } else if (in->op == V5_OP_XOR && in->dst >= 0 && in->dst < 16 &&
+                           in->src == in->dst) {
+                    /* Standard zeroing idiom `xor r, r` produces constant 0 (zero bit leak) */
+                    cmp_kind = CMP_NONE;
+                    assign_scalar_reg(&regs[in->dst], in);
                 } else if (in->op == V5_OP_AND && in->dst >= 0 && in->dst < 16) {
                     cmp_kind = CMP_NONE;
                     RegCap rdst = regs[in->dst];
                     RegCap rsrc = (in->src >= 0 && in->src < 16) ? regs[in->src] : make_scalar_cap();
+                    if (rdst.kind != TAG_SCALAR || rsrc.kind != TAG_SCALAR) {
+                        fail_res(out_res, V5_ERR_PTR_LEAK, in->offset, 0,
+                                 "bitwise AND on host pointer register (SEC-42)");
+                        goto cleanup_pass5_fail;
+                    }
                     RegCap res = make_scalar_cap();
                     /* Grant dict-slot bound ONLY when ANDing 64-bit value with proven slot_mask */
                     if (in->width == 8) {
@@ -2330,6 +2481,11 @@ int32_t stella_v5_verify_reentrant(
                     regs[in->dst] = res;
                 } else if (in->op == V5_OP_ANDI && in->dst >= 0 && in->dst < 16) {
                     cmp_kind = CMP_NONE;
+                    if (regs[in->dst].kind != TAG_SCALAR) {
+                        fail_res(out_res, V5_ERR_PTR_LEAK, in->offset, 0,
+                                 "ANDI on host pointer register (SEC-42)");
+                        goto cleanup_pass5_fail;
+                    }
                     RegCap res = make_scalar_cap();
                     if (in->imm >= 0) {
                         /* Record exact upper bound; validated against slice cap/elem_size at access */
@@ -2339,6 +2495,12 @@ int32_t stella_v5_verify_reentrant(
                     regs[in->dst] = res;
                 } else if (in->op == V5_OP_LEA && in->dst >= 0 && in->dst < 16) {
                     cmp_kind = CMP_NONE;
+                    if ((in->src >= 0 && in->src < 16 && regs[in->src].kind != TAG_SCALAR) ||
+                        (in->idx >= 0 && in->idx < 16 && regs[in->idx].kind != TAG_SCALAR)) {
+                        fail_res(out_res, V5_ERR_PTR_LEAK, in->offset, 0,
+                                 "LEA over host pointer register coerces pointer to scalar (SEC-42)");
+                        goto cleanup_pass5_fail;
+                    }
                     RegCap res = make_scalar_cap();
                     /* Preserve dict-entry bound ONLY on exact 64-bit `lea r, [e + e*2]` */
                     if (in->width == 8 && in->src >= 0 && in->src < 16 &&
@@ -2351,13 +2513,38 @@ int32_t stella_v5_verify_reentrant(
                     regs[in->dst] = res;
                 } else if (in->op == V5_OP_CQO) {
                     cmp_kind = CMP_NONE;
+                    if (regs[0].kind != TAG_SCALAR) {
+                        fail_res(out_res, V5_ERR_PTR_LEAK, in->offset, 0,
+                                 "CQO sign-extension of host pointer register (SEC-42)");
+                        goto cleanup_pass5_fail;
+                    }
                     regs[2] = make_scalar_cap();
                 } else if (in->op == V5_OP_IDIV) {
                     cmp_kind = CMP_NONE;
                     regs[0] = make_scalar_cap();
                     regs[2] = make_scalar_cap();
+                } else if (in->op == V5_OP_MOVQ_XMM_GPR || in->op == V5_OP_CVTSI2SD) {
+                    cmp_kind = CMP_NONE;
+                    if (in->src >= 0 && in->src < 16 && regs[in->src].kind != TAG_SCALAR) {
+                        fail_res(out_res, V5_ERR_PTR_LEAK, in->offset, 0,
+                                 "GPR-to-XMM transfer of host pointer register (SEC-42)");
+                        goto cleanup_pass5_fail;
+                    }
                 } else if (insn_writes_gpr_dst(in)) {
                     cmp_kind = CMP_NONE;
+                    /* SEC-42: Forbid ALU/shift/extend coercion of pointer registers into scalars */
+                    bool reads_dst = (in->op != V5_OP_MOVI && in->op != V5_OP_SETCC &&
+                                      in->op != V5_OP_MOVZX && in->op != V5_OP_MOVSX &&
+                                      in->op != V5_OP_CVTTSD2SI && in->op != V5_OP_MOVQ_GPR_XMM);
+                    bool reads_src = (in->op != V5_OP_MOVI && in->op != V5_OP_SETCC &&
+                                      in->op != V5_OP_CVTTSD2SI && in->op != V5_OP_MOVQ_GPR_XMM &&
+                                      in->src >= 0 && in->src < 16);
+                    if ((reads_dst && regs[in->dst].kind != TAG_SCALAR) ||
+                        (reads_src && regs[in->src].kind != TAG_SCALAR)) {
+                        fail_res(out_res, V5_ERR_PTR_LEAK, in->offset, 0,
+                                 "ALU/extend instruction coerces host pointer into scalar (SEC-42)");
+                        goto cleanup_pass5_fail;
+                    }
                     assign_scalar_reg(&regs[in->dst], in);
                 } else {
                     cmp_kind = CMP_NONE;

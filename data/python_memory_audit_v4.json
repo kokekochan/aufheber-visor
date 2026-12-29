@@ -1,13 +1,13 @@
 {
-  "abi_version": "4.0.0",
-  "vm_rss_kib": 22696,
-  "vm_rss_mib": 22.16,
-  "vm_hwm_kib": 22696,
-  "vm_size_kib": 34236,
+  "abi_version": "4.1.0",
+  "vm_rss_kib": 23108,
+  "vm_rss_mib": 22.57,
+  "vm_hwm_kib": 23108,
+  "vm_size_kib": 34260,
   "threads": 1,
-  "dudect_av_ct_eq_abs_t": 0.221,
+  "dudect_av_ct_eq_abs_t": 1.305,
   "dudect_av_ct_eq_leak": false,
-  "dudect_leaky_ctrl_abs_t": 719.852,
+  "dudect_leaky_ctrl_abs_t": 762.478,
   "dudect_leaky_ctrl_leak": true,
   "ok": true
 }

@@ -17,7 +17,7 @@ log() {
     echo "$*" | tee -a "$SUMMARY"
 }
 
-log "=== AUFHEBER-VISOR v4.0.0 Bare-Metal Verification ==="
+log "=== AUFHEBER-VISOR v4.1.0 Bare-Metal Verification ==="
 log "Timestamp UTC: $TS_TAG"
 log "Host: $HOST_TAG | Kernel: $(uname -a)"
 log "Compiler: $(cc --version | head -n 1)"
@@ -34,12 +34,12 @@ log "Compiler: $(cc --version | head -n 1)"
 
 cd "$SRC_DIR"
 
-# 2. Clean Release Build + 48-Vector Security/Concurrency Suite + Dudect + Batch Ring + Nano Floor
-log "[1/7] Building Release + Freestanding Minimal Binary..."
+# 2. Clean Release Build + 56-Vector Security/Concurrency Suite + Dudect + Batch Ring + Nano Floor Probe
+log "[1/7] Building Release + Freestanding Nano Floor Probe..."
 make clean > "$OUT_DIR/build.log" 2>&1
 make all >> "$OUT_DIR/build.log" 2>&1
 
-log "[2/7] Executing v4.0.0 Benchmark, 48-Vector Security Suite, Dudect & Minimal Binary..."
+log "[2/7] Executing v4.1.0 Benchmark, 56-Vector Security Suite, Dudect & Nano Floor Probe..."
 ./aufheber_visor_bench "$OUT_DIR/aufheber_visor_v4_bench.json" | tee "$OUT_DIR/bench_stdout.log"
 ./aufheber_visor_nano > "$OUT_DIR/aufheber_visor_v4_nano.json"
 log "  Minimal ELF size: $(stat -c%s ./aufheber_visor_nano) bytes"
@@ -71,12 +71,12 @@ if command -v python3 >/dev/null 2>&1; then
     fi
 fi
 
-# 6. Formal Z3 12-Theorem QF_BV Verification (if z3 is installed)
-log "[6/7] Running Z3 12-Theorem QF_BV Formal Verification..."
+# 6. Formal Z3 13-Theorem QF_BV Verification (if z3 is installed)
+log "[6/7] Running Z3 13-Theorem QF_BV Formal Verification..."
 if command -v z3 >/dev/null 2>&1; then
     z3 formal/aufheber_visor_invariants.smt2 > "$OUT_DIR/z3_formal_proof.log" 2>&1 || true
     UNSAT_N="$(grep -c '^unsat$' "$OUT_DIR/z3_formal_proof.log" || true)"
-    log "  Z3 UNSAT proof count: ${UNSAT_N} / 12"
+    log "  Z3 UNSAT proof count: ${UNSAT_N} / 13"
 else
     echo "z3 not installed on host" > "$OUT_DIR/z3_formal_proof.log"
     log "  Z3 not installed (skipped; see formal_symbolic.log)"
@@ -98,7 +98,7 @@ else
 fi
 
 # Finalize summary.log BEFORE generating SHA256SUMS.txt
-log "=== DONE: AUFHEBER-VISOR v4.0.0 Bare-Metal Verification Complete ==="
+log "=== DONE: AUFHEBER-VISOR v4.1.0 Bare-Metal Verification Complete ==="
 
 (
     cd "$OUT_DIR"

@@ -26,6 +26,9 @@
 #ifndef MFD_EXEC
 #define MFD_EXEC 0x0010U
 #endif
+#ifndef F_SEAL_FUTURE_WRITE
+#define F_SEAL_FUTURE_WRITE 0x0010
+#endif
 #ifndef F_SEAL_EXEC
 #define F_SEAL_EXEC 0x0020
 #endif
@@ -241,15 +244,20 @@ AlkahestSealedCode alkahest_seal_admit_rx(const char *label,
     memcpy(wr, raw_bytes, code_len);
     munmap(wr, map_len);
 
-    /* SEAL-BEFORE-VERIFY: Lock backing bytes immutable BEFORE the verifier reads a single byte */
+    /* SEAL-BEFORE-VERIFY: Lock backing bytes immutable BEFORE the verifier reads a single byte.
+     * SEC-44: Explicitly request F_SEAL_FUTURE_WRITE (0x10) alongside F_SEAL_EXEC (0x20) -> 0x3F
+     * when supported by the host kernel, falling back cleanly to 0x2F on older kernels/gVisor. */
     int base_seals = F_SEAL_SHRINK | F_SEAL_GROW | F_SEAL_WRITE;
-    if (fcntl(fd, F_ADD_SEALS, base_seals | F_SEAL_EXEC) == 0) {
+    if (fcntl(fd, F_ADD_SEALS, base_seals | F_SEAL_FUTURE_WRITE | F_SEAL_EXEC) == 0) {
+        sc.f_seal_exec_applied = true;
+    } else if (fcntl(fd, F_ADD_SEALS, base_seals | F_SEAL_EXEC) == 0) {
         sc.f_seal_exec_applied = true;
     } else if (require_strict_mseal) {
         snprintf(sc.diag, sizeof(sc.diag), "STRICT_F_SEAL_EXEC_FAILED(errno=%d)", errno);
         close(fd);
         return sc;
-    } else if (fcntl(fd, F_ADD_SEALS, base_seals) != 0) {
+    } else if (fcntl(fd, F_ADD_SEALS, base_seals | F_SEAL_FUTURE_WRITE) != 0 &&
+               fcntl(fd, F_ADD_SEALS, base_seals) != 0) {
         snprintf(sc.diag, sizeof(sc.diag), "F_ADD_SEALS failed errno=%d", errno);
         close(fd);
         return sc;
