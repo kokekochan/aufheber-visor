@@ -92,7 +92,7 @@ static inline void av_spin_unlock(_Atomic uint32_t *lk) {
 static inline uint64_t av_rdtscp_cycles(void) {
 #if defined(__x86_64__) || defined(__i386__)
     uint32_t lo = 0, hi = 0, aux = 0;
-    __asm__ __volatile__("rdtscp" : "=a"(lo), "=d"(hi), "=c"(aux) :: "memory");
+    __asm__ __volatile__("rdtscp\n\tlfence" : "=a"(lo), "=d"(hi), "=c"(aux) :: "memory");
     return ((uint64_t)hi << 32) | (uint64_t)lo;
 #else
     return av_now_ns();
@@ -2192,6 +2192,10 @@ AV_API AvStatus av_syscall_batch(AvVisor *v, uint8_t caller_tenant,
     if (!t->active) return AV_ERR_INVALID_ARG;
     uint64_t t_rights = atomic_load_explicit(&t->rights_mask, memory_order_acquire);
     if (atomic_load_explicit(&t->fuse.tripped, memory_order_acquire)) {
+        for (uint32_t j = 0u; j < count; j++) {
+            cqes[j].status = AV_ERR_QUARANTINED;
+            cqes[j].ret = 0;
+        }
         if (out_completed) *out_completed = 0u;
         return AV_ERR_QUARANTINED;
     }
@@ -2307,38 +2311,43 @@ static AvDudectResult av_dudect_run_cmp_harness(bool use_ct, uint32_t samples_pe
 
     __attribute__((aligned(64))) uint8_t secret[256];
     __attribute__((aligned(64))) uint8_t work[256];
-    __attribute__((aligned(64))) uint8_t class_a[256];
-    __attribute__((aligned(64))) uint8_t class_b[256];
     for (uint32_t i = 0; i < 256u; i++) {
-        secret[i]  = (uint8_t)(i * 37u + 13u);
-        class_a[i] = secret[i];
-        class_b[i] = secret[i];
+        secret[i] = (uint8_t)(i * 37u + 13u);
+        work[i]   = secret[i];
     }
-    class_a[255] ^= 0xFFu;
-    class_b[0]   ^= 0xFFu;
 
     volatile uint64_t sink = 0;
     for (uint32_t w = 0; w < 200u; w++) {
-        memcpy(work, (w & 1u) ? class_a : class_b, 256u);
+        uint8_t m_a = (uint8_t)((w & 1u) ? 0xFFu : 0x00u);
+        uint8_t m_b = (uint8_t)((w & 1u) ? 0x00u : 0xFFu);
+        work[0]   = (uint8_t)(secret[0] ^ m_b);
+        work[255] = (uint8_t)(secret[255] ^ m_a);
         sink += (uint64_t)(use_ct ? av_ct_eq(secret, work, 256u)
                                   : av_leaky_early_cmp_control(secret, work, 256u));
     }
 
+    uint64_t *bins[2] = { tb, ta };
     uint64_t rng = 0x9E3779B97F4A7C15ULL;
     for (uint32_t i = 0; i < samples_per_class; i++) {
         rng ^= rng << 13; rng ^= rng >> 7; rng ^= rng << 17;
-        bool a_first = (rng & 1ULL) != 0ULL;
-        for (int pass = 0; pass < 2; pass++) {
-            bool is_a = (pass == 0) ? a_first : !a_first;
-            memcpy(work, is_a ? class_a : class_b, 256u);
+        uint8_t a_first = (uint8_t)(rng & 1ULL);
+        for (uint8_t pass = 0; pass < 2u; pass++) {
+            uint8_t is_a = (uint8_t)(a_first ^ pass);
+            uint8_t m_a = (uint8_t)(0u - is_a);
+            uint8_t m_b = (uint8_t)(~m_a);
+            work[0]   = (uint8_t)(secret[0] ^ m_b);
+            work[255] = (uint8_t)(secret[255] ^ m_a);
+#if defined(__x86_64__)
+            __asm__ __volatile__("mfence\n\tlfence" : : : "memory");
+#else
             av_spec_barrier();
+#endif
             uint64_t c0 = av_rdtscp_cycles();
             bool res = use_ct ? av_ct_eq(secret, work, 256u)
                               : av_leaky_early_cmp_control(secret, work, 256u);
             uint64_t c1 = av_rdtscp_cycles();
             sink += (uint64_t)res;
-            if (is_a) ta[i] = c1 - c0;
-            else      tb[i] = c1 - c0;
+            bins[is_a][i] = c1 - c0;
         }
     }
     (void)sink;
@@ -2370,33 +2379,40 @@ AV_API AvDudectResult av_dudect_audit_receipt(const AvVisor *v, const AvReceipt 
     uint64_t *tb = (uint64_t *)calloc(samples_per_class, sizeof(uint64_t));
     if (!ta || !tb) { free(ta); free(tb); return empty; }
 
-    __attribute__((aligned(64))) AvReceipt ra = *r;
-    __attribute__((aligned(64))) AvReceipt rb = *r;
-    __attribute__((aligned(64))) AvReceipt work_r;
-    ra.signature[63] &= 0x0Fu;
-    rb.signature[63] &= 0x0Fu;
-    ra.signature[32] ^= 0x01u;
-    rb.signature[62] ^= 0x01u;
+    __attribute__((aligned(64))) AvReceipt work_r = *r;
+    work_r.signature[63] &= 0x0Fu;
+    uint8_t base32 = work_r.signature[32];
+    uint8_t base62 = work_r.signature[62];
 
     volatile int sink = 0;
     for (uint32_t w = 0; w < 8u; w++) {
-        work_r = (w & 1u) ? ra : rb;
+        uint8_t m_a = (uint8_t)((w & 1u) ? 0x01u : 0x00u);
+        uint8_t m_b = (uint8_t)((w & 1u) ? 0x00u : 0x01u);
+        work_r.signature[32] = (uint8_t)(base32 ^ m_a);
+        work_r.signature[62] = (uint8_t)(base62 ^ m_b);
         sink += (int)av_receipt_verify(v, &work_r, code, code_len);
     }
+    uint64_t *bins[2] = { tb, ta };
     uint64_t rng = 0xD1B54A32D192ED03ULL;
     for (uint32_t i = 0; i < samples_per_class; i++) {
         rng ^= rng << 13; rng ^= rng >> 7; rng ^= rng << 17;
-        bool a_first = (rng & 1ULL) != 0ULL;
-        for (int pass = 0; pass < 2; pass++) {
-            bool is_a = (pass == 0) ? a_first : !a_first;
-            work_r = is_a ? ra : rb;
+        uint8_t a_first = (uint8_t)(rng & 1ULL);
+        for (uint8_t pass = 0; pass < 2u; pass++) {
+            uint8_t is_a = (uint8_t)(a_first ^ pass);
+            uint8_t m_a = is_a;
+            uint8_t m_b = (uint8_t)(1u - is_a);
+            work_r.signature[32] = (uint8_t)(base32 ^ m_a);
+            work_r.signature[62] = (uint8_t)(base62 ^ m_b);
+#if defined(__x86_64__)
+            __asm__ __volatile__("mfence\n\tlfence" : : : "memory");
+#else
             av_spec_barrier();
+#endif
             uint64_t c0 = av_rdtscp_cycles();
             AvStatus st = av_receipt_verify(v, &work_r, code, code_len);
             uint64_t c1 = av_rdtscp_cycles();
             sink += (int)st;
-            if (is_a) ta[i] = c1 - c0;
-            else      tb[i] = c1 - c0;
+            bins[is_a][i] = c1 - c0;
         }
     }
     (void)sink;
