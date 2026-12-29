@@ -1,12 +1,9 @@
-# AUFHEBER-VISOR Security & Concurrency Audit Log (`SEC-01`–`SEC-36`)
+# Security and concurrency audit history
 
-This document tracks every vulnerability, concurrency race, and hardening gap identified across internal adversarial red-team audits of AUFHEBER-VISOR (`v1.0.0` through `v4.0.0`), along with its root-cause fix, formal invariant (where applicable), and automated regression test in `src/aufheber_visor_bench.c`.
+This internal log records findings from versions 1 through 4. The identifiers link fixes to regression cases in the [test harness](../src/aufheber_visor_bench.c) and properties in the [formal models](../formal/).
 
----
+## Version 4 fixes (SEC-23–SEC-36)
 
-## Round 3 Deep Security & Concurrency Audit (`v3.0.0` -> `v4.0.0`, `SEC-23`–`SEC-36`)
-
-All 14 findings below were discovered by line-by-line adversarial code audit of `v3.0.0` and remediated at root cause in `v4.0.0`:
 
 | ID | Severity | Component | Vulnerability / Root Cause | Root-Cause Fix (`v4.0.0`) | Regression / Proof |
 |---|---|---|---|---|---|
