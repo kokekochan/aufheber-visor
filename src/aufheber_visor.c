@@ -1067,26 +1067,29 @@ static void av_voucher_free_kernel_internal(AvVisor *v, AvVoucherHandle handle) 
         av_vmeta_tenant(m) == tid && av_vmeta_gen(m) == gen) {
         ng = (uint16_t)(gen + 1u);
         if (ng == 0u) ng = 1u;
-        atomic_store_explicit(&vd->rights, 0ULL, memory_order_release);
-        atomic_store_explicit(&vd->meta, av_vmeta_pack_ex(false, true, true, tid, ng), memory_order_release);
+        /* CI-08: Publish inactive+draining with seq_cst BEFORE loading active_ops (Dekker).
+         * Keep payload/payload_len/rights immutable until active_ops drains to 0. */
+        atomic_store_explicit(&vd->meta, av_vmeta_pack_ex(false, true, true, tid, ng), memory_order_seq_cst);
         alloc_base = vd->alloc_base;
         alloc_len = vd->alloc_len;
         payload = vd->payload;
         payload_len = vd->payload_len;
-        vd->alloc_base = NULL;
-        vd->alloc_len = 0;
-        vd->payload = NULL;
-        vd->payload_len = 0;
         reclaimed = true;
     }
     pthread_mutex_unlock(&v->ctrl_lock);
     if (!reclaimed) return;
 
     uint32_t spins = 0u;
-    while (atomic_load_explicit(&vd->active_ops, memory_order_acquire) != 0u) {
+    while (atomic_load_explicit(&vd->active_ops, memory_order_seq_cst) != 0u) {
         av_cpu_relax();
         if ((++spins & 0x3FFu) == 0u) sched_yield();
     }
+    /* Quiescent: zero concurrent readers/writers; draining bit blocks slot reuse. */
+    atomic_store_explicit(&vd->rights, 0ULL, memory_order_release);
+    vd->alloc_base = NULL;
+    vd->alloc_len = 0;
+    vd->payload = NULL;
+    vd->payload_len = 0;
     if (payload && payload_len > 0) {
         size_t ps = av_page_size();
         size_t payload_bytes = ((size_t)payload_len + ps - 1u) / ps * ps;
@@ -1185,19 +1188,16 @@ AV_API AvStatus av_voucher_free(AvVisor *v, uint8_t caller_tenant, AvVoucherHand
     } else {
         ng = (uint16_t)(gen + 1u);
         if (ng == 0u) ng = 1u;
-        /* Mark inactive + draining so new pins fail immediately and alloc cannot reuse slot yet */
-        atomic_store_explicit(&vd->rights, 0ULL, memory_order_release);
+        /* CI-08: Mark inactive + draining with seq_cst so new pins fail immediately and
+         * alloc cannot reuse slot yet, while keeping vd->payload/payload_len/rights immutable
+         * until every already-pinned reader/writer drains active_ops to 0. */
         atomic_store_explicit(&vd->meta,
                               av_vmeta_pack_ex(false, false, true, caller_tenant, ng),
-                              memory_order_release);
+                              memory_order_seq_cst);
         alloc_base = vd->alloc_base;
         alloc_len = vd->alloc_len;
         payload = vd->payload;
         payload_len = vd->payload_len;
-        vd->alloc_base = NULL;
-        vd->alloc_len = 0;
-        vd->payload = NULL;
-        vd->payload_len = 0;
     }
     pthread_mutex_unlock(&v->ctrl_lock);
 
@@ -1206,12 +1206,19 @@ AV_API AvStatus av_voucher_free(AvVisor *v, uint8_t caller_tenant, AvVoucherHand
         return err_st;
     }
 
-    /* SEC-25: Quiescent drain — wait until every concurrent reader/writer unpins this voucher */
+    /* SEC-25 / CI-08: Quiescent drain — wait until every concurrent reader/writer unpins this voucher */
     uint32_t spins = 0u;
-    while (atomic_load_explicit(&vd->active_ops, memory_order_acquire) != 0u) {
+    while (atomic_load_explicit(&vd->active_ops, memory_order_seq_cst) != 0u) {
         av_cpu_relax();
         if ((++spins & 0x3FFu) == 0u) sched_yield();
     }
+
+    /* Now strictly quiescent: zero pointers/metadata before unmapping */
+    atomic_store_explicit(&vd->rights, 0ULL, memory_order_release);
+    vd->alloc_base = NULL;
+    vd->alloc_len = 0;
+    vd->payload = NULL;
+    vd->payload_len = 0;
 
     if (payload && payload_len > 0) {
         size_t ps = av_page_size();
@@ -1233,7 +1240,7 @@ AV_API AvStatus av_voucher_free(AvVisor *v, uint8_t caller_tenant, AvVoucherHand
     return AV_OK;
 }
 
-/* Lock-free voucher pin-and-resolve (SEC-25): prevents concurrent av_voucher_free UAF.
+/* Lock-free voucher pin-and-resolve (SEC-25 / CI-08): prevents concurrent av_voucher_free UAF.
  * On AV_OK, caller MUST call av_voucher_unpin(out_vd) when finished accessing *out_ptr.
  */
 static inline AvStatus av_voucher_pin_fast(AvVisor *v, uint8_t caller_tenant,
@@ -1270,9 +1277,9 @@ static inline AvStatus av_voucher_pin_fast(AvVisor *v, uint8_t caller_tenant,
         return AV_ERR_STALE_GEN;
     }
 
-    /* Pin BEFORE loading payload/payload_len, then re-verify meta so concurrent free sees active_ops > 0 */
-    atomic_fetch_add_explicit(&vd->active_ops, 1u, memory_order_acq_rel);
-    uint64_t m2 = atomic_load_explicit(&vd->meta, memory_order_acquire);
+    /* Pin with seq_cst BEFORE loading payload/payload_len, then re-verify meta (Dekker). */
+    atomic_fetch_add_explicit(&vd->active_ops, 1u, memory_order_seq_cst);
+    uint64_t m2 = atomic_load_explicit(&vd->meta, memory_order_seq_cst);
     if (m2 != m) {
         atomic_fetch_sub_explicit(&vd->active_ops, 1u, memory_order_release);
         av_fuse_record_fault(v, caller_tenant, av_vmeta_active(m2) ? 3 : 2);
@@ -1285,12 +1292,14 @@ static inline AvStatus av_voucher_pin_fast(AvVisor *v, uint8_t caller_tenant,
         av_fuse_record_fault(v, caller_tenant, 2);
         return AV_ERR_RIGHTS;
     }
-    if ((uint64_t)off + (uint64_t)nbytes > (uint64_t)vd->payload_len || !vd->payload) {
+    uint8_t *base = vd->payload;
+    uint32_t plen = vd->payload_len;
+    if (!base || (uint64_t)off + (uint64_t)nbytes > (uint64_t)plen) {
         atomic_fetch_sub_explicit(&vd->active_ops, 1u, memory_order_release);
         av_fuse_record_fault(v, caller_tenant, 2);
         return AV_ERR_OOB;
     }
-    *out_ptr = vd->payload + off;
+    *out_ptr = base + off;
     if (out_vd) *out_vd = vd;
     return AV_OK;
 }

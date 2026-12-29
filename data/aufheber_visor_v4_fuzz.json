@@ -2,8 +2,8 @@
   "version": "4.1.0",
   "iterations": 100000,
   "crashes": 0,
-  "elapsed_ms": 223.136,
-  "ops_per_sec": 448157.7,
+  "elapsed_ms": 248.399,
+  "ops_per_sec": 402578.5,
   "modes": {
     "stella_x86_decode_verify": 20000,
     "syscall_dispatch": 20000,

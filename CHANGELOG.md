@@ -17,8 +17,9 @@ All notable changes to **AUFHEBER-VISOR** follow Semantic Versioning.
 - **`SEC-46` (High, Cryptographic Hardening):** Added `ge_is_small_order()` in `ns_ed25519_verify()` to reject identity and order-2/4/8 torsion public keys/nonces, and added `av_dudect_audit_ed25519_sign()` to audit secret-key Ed25519 scalar multiplication under strict `|t| <= 4.5` (`RT-55`).
 - **`SEC-47` (High, Fault Counter Saturation):** Replaced non-saturating atomic increment in `av_fuse_record_fault()` with `av_atomic_sat_inc_u32()` so fault counters at `UINT32_MAX` saturate instead of wrapping to `0` (`RT-56`, upgraded Formal Theorem `T5`).
 
-### Formal Verification & Honest Scoping
-- **Non-Tautological Formal Proofs (`13/13 PROVEN`):** Replaced tautological `T5` with exact 2-case saturating transition proof, upgraded `T10` to a 4-step unrolled batch-ring state machine (`k=0` pre-entry + mid-batch trip), upgraded `T12` to universally quantified slice indexing `i < len`, and added `T13` (`SEC-37` dictionary `slot_mask`/`slot_cap` safety).
+### Formal Verification, CI Adjudication & Honest Scoping
+- **`CI-08` (Critical, Concurrent Voucher Reclamation Race):** Caught by live Linux 7.0 Clang UBSan (`-fsanitize=pointer-overflow`) during `RT-46`: `av_voucher_free()` and `av_voucher_free_kernel_internal()` previously zeroed `vd->payload`/`vd->payload_len`/`vd->rights` before waiting for `active_ops == 0`. Deferred all field zeroing until after the quiescent `active_ops == 0` drain and upgraded the pin/drain Dekker pair to C11 `memory_order_seq_cst`.
+- **Non-Tautological Formal Proofs (`13/13 PROVEN`, Z3 `13/13 unsat`):** Replaced tautological `T5` with exact 2-case saturating transition proof, upgraded `T10` to a 4-step unrolled batch-ring state machine (`k=0` pre-entry + mid-batch trip), upgraded `T12` to universally quantified slice indexing `i < len`, and added `T13` (`SEC-37` dictionary `slot_mask`/`slot_cap` safety).
 - **Telemetry & Nomenclature Synchronization:** Labeled `aufheber_visor_nano` honestly as `aufheber_visor_nano_primitive_floor_probe`, labeled `av_warm_receipt` honestly as O(1) cached re-admission (`av_cached_readmit`), added end-of-run atomic audit conservation assertions (`retained + dropped == total`), and bumped ABI to `0x040100` (`33` `AV_API`-only `av_*` symbols).
 
 ## [4.0.1] - 2026-12-29 (Post-Publish CI & Concurrency Hardening)
