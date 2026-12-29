@@ -28,6 +28,17 @@
 
 typedef int64_t (*AvStellaKernelFn)(SolV5CapEnv *env, int64_t fuel_budget);
 
+/* Raw Stella-verified x86-64 codelets are page-aligned mmap RX blobs and do not
+ * carry Clang's -fsanitize=function -8(%rip) RTTI type header before entry. */
+#if defined(__clang__)
+__attribute__((no_sanitize("function")))
+#endif
+static inline int64_t av_invoke_stella_codelet(AvStellaKernelFn fn,
+                                               SolV5CapEnv *env,
+                                               int64_t fuel_budget) {
+    return fn(env, fuel_budget);
+}
+
 /* Atomic rw_state bit definitions for AvCapSlot */
 #define AV_RW_WRITER_BIT   (1ULL << 63)
 #define AV_RW_READER_MASK  0x00000000FFFFFFFFULL
@@ -1562,7 +1573,7 @@ AV_API AvStatus av_cap_live_swap_dad(AvVisor *v, uint8_t caller_tenant, uint32_t
     }
 
     if (tau_fn != NULL && slot->state_env != NULL) {
-        (void)tau_fn(slot->state_env, 1024);
+        (void)av_invoke_stella_codelet(tau_fn, slot->state_env, 1024);
     }
 
     atomic_store_explicit(&slot->entry_rx,
@@ -2118,7 +2129,7 @@ static inline AvStatus av_syscall_exec_one(AvVisor *v, AvTenant *t, uint8_t call
             uint32_t done = 0u;
             for (; done < iters; done++) {
                 env->status = SOL_V5_OK;
-                r = fn(env, fuel);
+                r = av_invoke_stella_codelet(fn, env, fuel);
                 env_status = env->status;
                 if (env_status != SOL_V5_OK) {
                     done++;
@@ -2157,10 +2168,13 @@ AV_API AvStatus av_syscall_dispatch(AvVisor *v, uint8_t caller_tenant, AvSyscall
     uint32_t tidx = av_nospec_index(caller_tenant, AV_MAX_TENANTS);
     AvTenant *t = &v->tenants[tidx];
     if (!t->active) return AV_ERR_INVALID_ARG;
+    /* Acquire rights_mask BEFORE fuse.tripped (reverse of av_tenant_quarantine's
+     * tripped=true -> rights_mask=0 store order) so a concurrent quarantine cannot
+     * surface as a spurious AV_ERR_RIGHTS instead of AV_ERR_QUARANTINED. */
+    uint64_t t_rights = atomic_load_explicit(&t->rights_mask, memory_order_acquire);
     if (atomic_load_explicit(&t->fuse.tripped, memory_order_acquire))
         return AV_ERR_QUARANTINED;
 
-    uint64_t t_rights = atomic_load_explicit(&t->rights_mask, memory_order_acquire);
     atomic_fetch_add_explicit(&t->dissolved_syscalls, 1ULL, memory_order_relaxed);
 
     return av_syscall_exec_one(v, t, caller_tenant, t_rights, sysno, a0, a1, a2, a3, out_ret);
@@ -2176,12 +2190,12 @@ AV_API AvStatus av_syscall_batch(AvVisor *v, uint8_t caller_tenant,
     uint32_t tidx = av_nospec_index(caller_tenant, AV_MAX_TENANTS);
     AvTenant *t = &v->tenants[tidx];
     if (!t->active) return AV_ERR_INVALID_ARG;
+    uint64_t t_rights = atomic_load_explicit(&t->rights_mask, memory_order_acquire);
     if (atomic_load_explicit(&t->fuse.tripped, memory_order_acquire)) {
         if (out_completed) *out_completed = 0u;
         return AV_ERR_QUARANTINED;
     }
 
-    uint64_t t_rights = atomic_load_explicit(&t->rights_mask, memory_order_acquire);
     uint32_t completed = 0u;
 
     for (uint32_t i = 0; i < count; i++) {
